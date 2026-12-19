@@ -86,7 +86,8 @@ pub struct App {
     last_saved: Option<Settings>,
     /// Depuis quand les réglages courants diffèrent de `last_saved`.
     save_dirty_since: Option<Instant>,
-    /// Volume master : volume de la sortie par défaut de Windows, suivi en direct.
+    /// Volume master : atténuation appliquée à toutes les sorties (le curseur
+    /// et les touches de volume clavier/potentiomètres le pilotent).
     master: MasterVolume,
     /// Icône de la zone de notification (menu Ouvrir / Quitter).
     tray: Option<Tray>,
@@ -131,6 +132,7 @@ impl App {
                 eprintln!("DFW Audio Router : {e}");
             }
         }
+        let master_gain = engine.master_gain.clone();
         let mut app = Self {
             engine,
             render: Vec::new(),
@@ -154,13 +156,19 @@ impl App {
             pending_restore,
             last_saved: None,
             save_dirty_since: None,
-            master: MasterVolume::start(),
+            master: MasterVolume::start(master_gain),
             tray: None,
             hidden: false,
             quit_requested: false,
             shutdown_done: false,
             main_hwnd: 0,
         };
+        // Volume master enregistré : appliqué tout de suite (il ne dépend
+        // d'aucun périphérique).
+        if let Some(saved) = &app.pending_restore {
+            app.master.set_volume(saved.master_volume);
+            app.master.set_mute(saved.master_mute);
+        }
         let main_hwnd = crate::tray::find_main_window();
         app.main_hwnd = main_hwnd;
         app.tray = Some(Tray::start(cc.egui_ctx.clone(), main_hwnd));
@@ -222,8 +230,10 @@ impl App {
             self.hidden = false;
         } else if !was_hidden && minimized == Some(true) && !close_requested {
             // Réduction par le bouton natif : même mode arrière-plan que la
-            // croix (l'interface cesse de se redessiner, CPU quasi nul).
+            // croix (l'interface cesse de se redessiner, CPU quasi nul) et
+            // retrait de la barre des tâches (icône cachée uniquement).
             self.hidden = true;
+            crate::tray::hide_from_taskbar(self.main_hwnd);
             self.save_if_dirty();
         }
         if close_requested && !self.hidden {
@@ -469,6 +479,8 @@ impl App {
             capture_running: self.engine.capture_target().is_some(),
             source_tab: self.source_tab,
             selected: self.selected.clone(),
+            master_volume: self.master.volume(),
+            master_mute: self.master.is_muted(),
         }
     }
 
@@ -795,9 +807,10 @@ impl App {
             });
     }
 
-    /// Volume master : volume de la sortie de lecture par défaut de Windows.
-    /// Les touches de volume du clavier, les potentiomètres et le mélangeur
-    /// Windows pilotent ce même volume, et le curseur le pilote aussi.
+    /// Volume master : atténue le gain (en dB) de toutes les sorties actives
+    /// dans le moteur, sans toucher au volume Windows. Les touches de volume
+    /// du clavier, les potentiomètres et le mélangeur Windows pilotent ce même
+    /// volume master (le volume Windows est remis à sa valeur de départ).
     fn master_card(&mut self, ui: &mut Ui) {
         let available = self.master.available();
         let volume = self.master.volume();
@@ -826,7 +839,7 @@ impl App {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if small_chip(ui, if muted { "Réactiver" } else { "Muet" }, muted, WARN)
                         .on_hover_text(
-                            "Coupe le son de la sortie par défaut de Windows (même mute que le système).",
+                            "Coupe le son de toutes les sorties du routeur, sans couper le reste de Windows.",
                         )
                         .clicked()
                     {
@@ -845,10 +858,10 @@ impl App {
             ui.add_space(1.0);
             let hint = if available {
                 format!(
-                    "{device} · touches de volume, potentiomètres et mélangeur Windows règlent ce volume. Chaque sortie garde son propre volume ci-dessous."
+                    "Atténue toutes les sorties actives, sans baisser le volume Windows. Les touches de volume, potentiomètres et le mélangeur Windows (repère : {device}) règlent ce volume master. Chaque sortie garde son propre volume ci-dessous."
                 )
             } else {
-                "Aucune sortie de lecture par défaut détectée pour le moment.".to_string()
+                "Atténue toutes les sorties actives, sans baisser le volume Windows. Aucune sortie de lecture par défaut détectée pour suivre les touches de volume.".to_string()
             };
             ui.add(Label::new(RichText::new(hint).size(10.5).color(DIM)).wrap());
         });

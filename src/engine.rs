@@ -55,6 +55,10 @@ pub struct Engine {
     pub stream_mode: StreamMode,
     pub file_loop: Arc<AtomicBool>,
     pub live_gain_db: Arc<AtomicU32>,
+    /// Gain master linéaire 0..1 appliqué à toutes les sorties (0 = muet).
+    /// Partagé avec le module de volume master : les touches de volume du
+    /// clavier le modifient même fenêtre réduite.
+    pub master_gain: Arc<AtomicU32>,
 }
 
 impl Default for Engine {
@@ -78,6 +82,7 @@ impl Engine {
             stream_mode: StreamMode::Shared,
             file_loop: Arc::new(AtomicBool::new(false)),
             live_gain_db: Arc::new(AtomicU32::new(0.0f32.to_bits())),
+            master_gain: Arc::new(AtomicU32::new(1.0f32.to_bits())),
         }
     }
 
@@ -115,6 +120,7 @@ impl Engine {
         let id_for_thread = device_id.clone();
         let ctl_for_thread = control.clone();
         let stop_for_thread = stop.clone();
+        let master_for_thread = self.master_gain.clone();
         let join = thread::Builder::new()
             .name(format!("dfw-out-{}", self.outputs.len()))
             .spawn(move || {
@@ -126,6 +132,7 @@ impl Engine {
                     latency,
                     stop_for_thread,
                     events,
+                    master_for_thread,
                 );
             })
             .map_err(|e| format!("impossible de lancer le thread de sortie : {e}"))?;

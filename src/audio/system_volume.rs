@@ -1,14 +1,28 @@
-//! Volume master : le volume de la sortie de lecture par défaut de Windows.
+//! Volume master appliqué dans le moteur audio (atténuation des sorties).
 //!
-//! L'application observe et pilote l'`IAudioEndpointVolume` de l'endpoint par
-//! défaut : les touches de volume du clavier, les potentiomètres et le
-//! mélangeur Windows règlent donc le même volume que le curseur de
-//! l'application, et Windows applique lui-même l'atténuation (aucun gain n'est
-//! ajouté en double dans le moteur).
+//! Le volume master n'agit **pas** sur le volume Windows : il réduit le gain
+//! (en dB) de toutes les sorties actives via un gain linéaire 0..1 partagé avec
+//! les threads de sortie (`Engine::master_gain`).
 //!
-//! Un thread dédié (COM MTA) s'abonne aux changements via
-//! `RegisterControlChangeNotify` et retombe sur un sondage régulier si
-//! l'abonnement échoue ; il suit aussi les changements de sortie par défaut.
+//! Pour que les touches de volume du clavier, les potentiomètres et le
+//! mélangeur Windows règlent quand même ce volume master, un thread dédié
+//! (COM MTA) surveille l'`IAudioEndpointVolume` de la sortie de lecture par
+//! défaut :
+//!
+//! - il mémorise le volume et le mute « de référence » de l'endpoint (ceux
+//!   qu'avait Windows au démarrage ou au branchement de la sortie) ;
+//! - dès qu'une variation externe est détectée (notification COM
+//!   `IAudioEndpointVolumeCallback`, avec sondage de repli si l'abonnement
+//!   échoue), le delta est reporté sur le volume master (chaque cran de touche
+//!   baisse ou monte le master du même pas), le mute externe bascule le mute
+//!   master, puis l'endpoint Windows est remis à sa valeur de référence : le
+//!   volume Windows ne reste pas baissé et aucune atténuation n'est appliquée
+//!   deux fois ;
+//! - il suit aussi les changements de sortie par défaut (nouvelle valeur de
+//!   référence pour la nouvelle sortie).
+//!
+//! Sans changement, le thread ne fait qu'une vérification par seconde environ
+//! (sortie par défaut et filet de sécurité), donc un CPU quasi nul.
 
 use super::devices::default_render_endpoint;
 use super::ComGuard;
@@ -29,46 +43,53 @@ use windows::Win32::Media::Audio::{
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 
 enum Command {
-    SetVolume(f32),
-    SetMute(bool),
+    /// L'endpoint a changé (notification COM) : relire volume et mute.
+    Wake,
     /// Re-synchronise tout de suite (sortie par défaut changée, erreur…).
     Refresh,
     Shutdown,
 }
 
-/// État partagé entre le thread de synchronisation, le callback COM et l'UI.
+/// État partagé entre le thread de surveillance, le callback COM et l'interface.
 struct Shared {
-    /// Volume master linéaire 0..1 (même échelle que `IAudioEndpointVolume`).
+    /// Volume master linéaire 0..1.
     volume: AtomicU32,
+    /// Mute master (appliqué aux sorties, pas à Windows).
     mute: AtomicBool,
+    /// `true` tant qu'une sortie par défaut est surveillée.
     available: AtomicBool,
     device_id: Mutex<String>,
     device_name: Mutex<String>,
+    /// Gain effectif (0 si muet, sinon `volume`) lu par les threads de sortie.
+    gain_sink: Arc<AtomicU32>,
 }
 
 impl Shared {
-    fn store_endpoint_values(&self, volume: f32, mute: bool) {
-        if volume.is_finite() {
-            self.volume
-                .store(volume.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
-        }
-        self.mute.store(mute, Ordering::Relaxed);
+    /// Publie le gain effectif vers le moteur audio.
+    fn publish_gain(&self) {
+        let volume = f32::from_bits(self.volume.load(Ordering::Relaxed)).clamp(0.0, 1.0);
+        let effective = if self.mute.load(Ordering::Relaxed) {
+            0.0
+        } else {
+            volume
+        };
+        self.gain_sink
+            .store(effective.to_bits(), Ordering::Relaxed);
     }
 }
 
+/// Reçoit les notifications de Windows quand le volume ou le mute de
+/// l'endpoint changent (touches clavier, potentiomètres, mélangeur…).
 #[implement(IAudioEndpointVolumeCallback)]
 struct VolumeCallback {
-    shared: Arc<Shared>,
+    tx: Sender<Command>,
 }
 
 impl IAudioEndpointVolumeCallback_Impl for VolumeCallback_Impl {
-    fn OnNotify(&self, pnotify: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> windows::core::Result<()> {
-        if !pnotify.is_null() {
-            // SAFETY : Windows fournit un pointeur valide le temps de l'appel.
-            let data = unsafe { &*pnotify };
-            self.shared
-                .store_endpoint_values(data.fMasterVolume, data.bMuted.as_bool());
-        }
+    fn OnNotify(&self, _pnotify: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> windows::core::Result<()> {
+        // Réveille le thread de surveillance, qui relit l'état réel et le
+        // reporte sur le volume master.
+        let _ = self.tx.send(Command::Wake);
         Ok(())
     }
 }
@@ -76,11 +97,17 @@ impl IAudioEndpointVolumeCallback_Impl for VolumeCallback_Impl {
 struct Session {
     id: String,
     endpoint: IAudioEndpointVolume,
+    /// Volume / mute Windows d'origine, restaurés après chaque variation
+    /// externe (touches clavier, potentiomètres, mélangeur…).
+    baseline_volume: f32,
+    baseline_mute: bool,
     subscribed: bool,
+    /// Référence COM du callback enregistré (à garder en vie).
+    notify: IAudioEndpointVolumeCallback,
 }
 
-/// Handle utilisé par l'interface : lecture sans verrou des valeurs, envoi des
-/// changements au thread de synchronisation.
+/// Handle utilisé par l'interface : lecture sans verrou des valeurs, écriture
+/// directe du gain master.
 pub struct MasterVolume {
     shared: Arc<Shared>,
     tx: Sender<Command>,
@@ -88,19 +115,24 @@ pub struct MasterVolume {
 }
 
 impl MasterVolume {
-    pub fn start() -> Self {
+    /// `gain_sink` est le gain linéaire partagé avec le moteur audio
+    /// (`Engine::master_gain`).
+    pub fn start(gain_sink: Arc<AtomicU32>) -> Self {
         let shared = Arc::new(Shared {
             volume: AtomicU32::new(1.0f32.to_bits()),
             mute: AtomicBool::new(false),
             available: AtomicBool::new(false),
             device_id: Mutex::new(String::new()),
             device_name: Mutex::new(String::new()),
+            gain_sink,
         });
+        shared.publish_gain();
         let (tx, rx) = unbounded();
         let worker_shared = shared.clone();
+        let callback_tx = tx.clone();
         let join = thread::Builder::new()
             .name("dfw-master-volume".into())
-            .spawn(move || worker(worker_shared, rx))
+            .spawn(move || worker(worker_shared, rx, callback_tx))
             .ok();
         Self {
             shared,
@@ -109,7 +141,7 @@ impl MasterVolume {
         }
     }
 
-    /// Volume master 0..1.
+    /// Volume master 0..1 (1 = 0 dB, aucune atténuation).
     pub fn volume(&self) -> f32 {
         f32::from_bits(self.shared.volume.load(Ordering::Relaxed))
     }
@@ -118,7 +150,8 @@ impl MasterVolume {
         self.shared.mute.load(Ordering::Relaxed)
     }
 
-    /// `false` tant qu'aucune sortie par défaut n'a pu être pilotée.
+    /// `true` tant que les touches de volume système peuvent être suivies
+    /// (une sortie de lecture par défaut est disponible).
     pub fn available(&self) -> bool {
         self.shared.available.load(Ordering::Relaxed)
     }
@@ -128,28 +161,28 @@ impl MasterVolume {
         self.shared.device_name.lock().clone()
     }
 
+    /// Règle le volume master : atténue immédiatement toutes les sorties.
+    /// Ne modifie jamais le volume Windows.
     pub fn set_volume(&self, volume: f32) {
         let v = if volume.is_finite() {
             volume.clamp(0.0, 1.0)
         } else {
             0.0
         };
-        // Mise à jour optimiste pour que le curseur reste fluide ; le thread
-        // confirme (ou corrige au prochain sondage) via le callback Windows.
         self.shared.volume.store(v.to_bits(), Ordering::Relaxed);
-        let _ = self.tx.send(Command::SetVolume(v));
+        self.shared.publish_gain();
     }
 
     pub fn set_mute(&self, mute: bool) {
         self.shared.mute.store(mute, Ordering::Relaxed);
-        let _ = self.tx.send(Command::SetMute(mute));
+        self.shared.publish_gain();
     }
 
     pub fn toggle_mute(&self) {
         self.set_mute(!self.is_muted());
     }
 
-    /// Relance immédiatement une synchronisation avec Windows.
+    /// Relance immédiatement une synchronisation avec la sortie par défaut.
     pub fn refresh(&self) {
         let _ = self.tx.send(Command::Refresh);
     }
@@ -164,49 +197,61 @@ impl Drop for MasterVolume {
     }
 }
 
-/// Temps entre deux vérifications de la sortie par défaut : long quand
-/// l'abonnement aux changements fonctionne, court sinon (sondage de repli).
-const PROBE_SUBSCRIBED: Duration = Duration::from_secs(1);
-const PROBE_POLLING: Duration = Duration::from_millis(120);
-const PROBE_NO_ENDPOINT: Duration = Duration::from_millis(500);
+/// Sondage de repli quand l'abonnement aux notifications a échoué.
+const POLL_UNSUBSCRIBED: Duration = Duration::from_millis(40);
+/// Intervalle de vérification de la sortie par défaut et filet de sécurité.
+const ENUM_INTERVAL: Duration = Duration::from_millis(1000);
+/// Intervalle de vérification quand aucune sortie par défaut n'est trouvée.
+const NO_ENDPOINT_INTERVAL: Duration = Duration::from_millis(400);
 
-fn worker(shared: Arc<Shared>, rx: Receiver<Command>) {
+fn worker(shared: Arc<Shared>, rx: Receiver<Command>, callback_tx: Sender<Command>) {
     let _com = ComGuard::new();
-    let callback: IAudioEndpointVolumeCallback = VolumeCallback {
-        shared: shared.clone(),
-    }
-    .into();
     let mut enumerator: Option<IMMDeviceEnumerator> = None;
     let mut session: Option<Session> = None;
-    let mut next_probe = Instant::now();
-    let mut force_probe = false;
+    let mut next_enum = Instant::now();
+    let mut force_enum = false;
 
     'main: loop {
-        let wait = if force_probe {
+        let poll = match &session {
+            Some(s) if s.subscribed => ENUM_INTERVAL,
+            Some(_) => POLL_UNSUBSCRIBED,
+            None => NO_ENDPOINT_INTERVAL,
+        };
+        let wait = if force_enum {
             Duration::ZERO
         } else {
-            next_probe.saturating_duration_since(Instant::now())
+            next_enum
+                .saturating_duration_since(Instant::now())
+                .min(poll)
         };
+        let mut sync = false;
         match rx.recv_timeout(wait) {
             Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
-            Ok(Command::Refresh) => force_probe = true,
-            Ok(cmd) => {
-                apply_command(cmd, session.as_ref(), &shared);
-                // Vide rapidement la file (glissement de curseur).
-                loop {
-                    match rx.try_recv() {
-                        Ok(Command::Shutdown) => break 'main,
-                        Ok(Command::Refresh) => force_probe = true,
-                        Ok(cmd) => apply_command(cmd, session.as_ref(), &shared),
-                        Err(_) => break,
-                    }
-                }
+            Ok(Command::Refresh) => force_enum = true,
+            Ok(Command::Wake) => sync = true,
+            Err(RecvTimeoutError::Timeout) => sync = true,
+        }
+        // Vide rapidement la file (notifications en rafale, glissement…).
+        loop {
+            match rx.try_recv() {
+                Ok(Command::Shutdown) => break 'main,
+                Ok(Command::Refresh) => force_enum = true,
+                Ok(Command::Wake) => sync = true,
+                Err(_) => break,
             }
-            Err(RecvTimeoutError::Timeout) => {}
         }
 
-        if force_probe || Instant::now() >= next_probe {
-            force_probe = false;
+        // 1) Variations externes de l'endpoint (touches clavier,
+        //    potentiomètres, mélangeur Windows) reportées sur le volume master.
+        if sync {
+            if let Some(s) = session.as_ref() {
+                sync_external(s, &shared);
+            }
+        }
+
+        // 2) Changement éventuel de sortie par défaut.
+        if force_enum || Instant::now() >= next_enum {
+            force_enum = false;
             if enumerator.is_none() {
                 enumerator =
                     unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.ok();
@@ -217,100 +262,105 @@ fn worker(shared: Arc<Shared>, rx: Receiver<Command>) {
                     let same = session.as_ref().map(|s| s.id == id).unwrap_or(false);
                     if !same {
                         if let Some(old) = session.take() {
-                            release(old, &callback);
+                            release(old);
                         }
-                        session = acquire(&mut enumerator, &id, &shared, &callback);
+                        session = enumerator
+                            .as_ref()
+                            .and_then(|en| acquire(en, &id, &callback_tx));
                     }
                     *shared.device_id.lock() = id;
                     *shared.device_name.lock() = name;
-                    match &session {
-                        Some(s) => {
-                            // Filet de sécurité : le callback peut manquer un
-                            // changement (réinitialisation du pilote…) ; sans
-                            // abonnement, ce sondage est le seul mécanisme.
-                            pull(&s.endpoint, &shared);
-                            shared.available.store(true, Ordering::Relaxed);
-                            next_probe = Instant::now()
-                                + if s.subscribed {
-                                    PROBE_SUBSCRIBED
-                                } else {
-                                    PROBE_POLLING
-                                };
-                        }
-                        None => {
-                            shared.available.store(false, Ordering::Relaxed);
-                            next_probe = Instant::now() + PROBE_POLLING;
-                        }
-                    }
+                    shared
+                        .available
+                        .store(session.is_some(), Ordering::Relaxed);
                 }
                 None => {
                     if let Some(old) = session.take() {
-                        release(old, &callback);
+                        release(old);
                     }
                     shared.available.store(false, Ordering::Relaxed);
                     shared.device_id.lock().clear();
                     shared.device_name.lock().clear();
-                    next_probe = Instant::now() + PROBE_NO_ENDPOINT;
                 }
             }
+            next_enum = Instant::now()
+                + if session.is_some() {
+                    ENUM_INTERVAL
+                } else {
+                    NO_ENDPOINT_INTERVAL
+                };
         }
     }
 
     if let Some(old) = session.take() {
-        release(old, &callback);
+        release(old);
     }
 }
 
-fn apply_command(cmd: Command, session: Option<&Session>, shared: &Shared) {
-    match cmd {
-        Command::SetVolume(v) => {
-            if let Some(s) = session {
-                if unsafe { s.endpoint.SetMasterVolumeLevelScalar(v, ptr::null()) }.is_ok() {
-                    shared.volume.store(v.to_bits(), Ordering::Relaxed);
-                }
+/// Compare l'état de l'endpoint à sa référence ; toute variation externe est
+/// reportée sur le volume master puis l'endpoint Windows est restauré.
+fn sync_external(s: &Session, shared: &Shared) {
+    let volume = unsafe { s.endpoint.GetMasterVolumeLevelScalar() };
+    let mute = unsafe { s.endpoint.GetMute() };
+    if let Ok(v) = volume {
+        let delta = v - s.baseline_volume;
+        if delta.abs() > 0.004 {
+            let current = f32::from_bits(shared.volume.load(Ordering::Relaxed));
+            // Arrondi au millième pour éviter la dérive des flottants dans les
+            // réglages enregistrés (ex. 0,96000004).
+            let next = ((current + delta).clamp(0.0, 1.0) * 1000.0).round() / 1000.0;
+            shared.volume.store(next.to_bits(), Ordering::Relaxed);
+            shared.publish_gain();
+            // Remet le volume Windows à sa valeur de référence : le volume
+            // système ne baisse pas, seule l'atténuation des sorties change.
+            unsafe {
+                let _ = s
+                    .endpoint
+                    .SetMasterVolumeLevelScalar(s.baseline_volume, ptr::null());
             }
         }
-        Command::SetMute(m) => {
-            if let Some(s) = session {
-                if unsafe { s.endpoint.SetMute(m, ptr::null()) }.is_ok() {
-                    shared.mute.store(m, Ordering::Relaxed);
-                }
+    }
+    if let Ok(m) = mute {
+        let m = m.as_bool();
+        if m != s.baseline_mute {
+            let next = !shared.mute.load(Ordering::Relaxed);
+            shared.mute.store(next, Ordering::Relaxed);
+            shared.publish_gain();
+            unsafe {
+                let _ = s.endpoint.SetMute(s.baseline_mute, ptr::null());
             }
         }
-        Command::Refresh | Command::Shutdown => {}
     }
 }
 
-/// Ouvre l'endpoint et s'abonne à ses changements de volume.
+/// Ouvre l'endpoint, mémorise son volume / mute de référence et s'abonne à
+/// ses changements.
 fn acquire(
-    enumerator: &mut Option<IMMDeviceEnumerator>,
+    en: &IMMDeviceEnumerator,
     id: &str,
-    shared: &Shared,
-    callback: &IAudioEndpointVolumeCallback,
+    callback_tx: &Sender<Command>,
 ) -> Option<Session> {
-    let en = enumerator.as_ref()?;
     let device = super::devices::open_device(en, id).ok()?;
     let endpoint: IAudioEndpointVolume = unsafe { device.Activate(CLSCTX_ALL, None) }.ok()?;
-    let subscribed = unsafe { endpoint.RegisterControlChangeNotify(callback) }.is_ok();
-    pull(&endpoint, shared);
+    let baseline_volume = unsafe { endpoint.GetMasterVolumeLevelScalar() }.unwrap_or(1.0);
+    let baseline_mute = unsafe { endpoint.GetMute() }.map(|m| m.as_bool()).unwrap_or(false);
+    let notify: IAudioEndpointVolumeCallback = VolumeCallback {
+        tx: callback_tx.clone(),
+    }
+    .into();
+    let subscribed = unsafe { endpoint.RegisterControlChangeNotify(&notify) }.is_ok();
     Some(Session {
         id: id.to_string(),
         endpoint,
+        baseline_volume,
+        baseline_mute,
         subscribed,
+        notify,
     })
 }
 
-fn release(session: Session, callback: &IAudioEndpointVolumeCallback) {
+fn release(session: Session) {
     if session.subscribed {
-        unsafe { session.endpoint.UnregisterControlChangeNotify(callback) }.ok();
-    }
-}
-
-/// Relit volume et mute directement auprès de Windows.
-fn pull(endpoint: &IAudioEndpointVolume, shared: &Shared) {
-    let volume = unsafe { endpoint.GetMasterVolumeLevelScalar() };
-    let mute = unsafe { endpoint.GetMute() };
-    if let (Ok(v), Ok(m)) = (volume, mute) {
-        shared.store_endpoint_values(v, m.as_bool());
+        unsafe { session.endpoint.UnregisterControlChangeNotify(&session.notify) }.ok();
     }
 }

@@ -290,23 +290,27 @@ struct OutputProcessor {
     delay_line: Vec<[f32; 2]>,
     delay_write: usize,
     peak_smooth: f32,
+    /// Gain master linéaire 0..1 partagé par toutes les sorties (0 = muet).
+    master_gain: Arc<AtomicU32>,
 }
 
 impl OutputProcessor {
-    fn new() -> Self {
+    fn new(master_gain: Arc<AtomicU32>) -> Self {
         let frames = (MAX_DELAY_MS * SAMPLE_RATE as f32 / 1000.0).ceil() as usize + 1;
         Self {
             chain: StereoChain::new(),
             delay_line: vec![[0.0; 2]; frames],
             delay_write: 0,
             peak_smooth: 0.0,
+            master_gain,
         }
     }
 
     fn process_block(&mut self, ctl: &OutputControl, input: &[[f32; 2]], out: &mut [[f32; 2]]) -> f32 {
         self.chain.update(&ctl.chain_params());
         let mute = ctl.mute();
-        let gain = if mute { 0.0 } else { ctl.gain() };
+        let master = f32::from_bits(self.master_gain.load(Ordering::Relaxed)).clamp(0.0, 1.0);
+        let gain = if mute { 0.0 } else { ctl.gain() * master };
         let sign = if ctl.invert() { -1.0 } else { 1.0 };
         let gain_signed = gain * sign;
         let delay_frames = ((ctl.delay_ms() * 0.001 * SAMPLE_RATE as f32).round() as usize)
@@ -660,6 +664,7 @@ pub fn run_output(
     mode: StreamMode,
     latency: LatencyMode,
     stop: &Arc<AtomicBool>,
+    master_gain: &Arc<AtomicU32>,
 ) -> Result<(), String> {
     let _com = ComGuard::new();
     let _mmcss = boost_audio_thread();
@@ -688,7 +693,7 @@ pub fn run_output(
     let tracker = hub.register_reader();
     let target_lag = latency.target_frames();
     let mut read_state = ReadState::default();
-    let mut processor = OutputProcessor::new();
+    let mut processor = OutputProcessor::new(master_gain.clone());
     let mut scratch_in = vec![[0.0f32; 2]; MAX_CALLBACK_FRAMES];
     let mut scratch_out = vec![[0.0f32; 2]; MAX_CALLBACK_FRAMES];
 
@@ -781,6 +786,7 @@ pub fn run_output(
 
 /// Point d'entrée du thread : envoie un événement à l'interface en cas d'erreur
 /// ou d'arrêt inattendu.
+#[allow(clippy::too_many_arguments)]
 pub fn output_thread_main(
     device_id: String,
     ctl: Arc<OutputControl>,
@@ -789,9 +795,10 @@ pub fn output_thread_main(
     latency: LatencyMode,
     stop: Arc<AtomicBool>,
     events: crossbeam_channel::Sender<EngineEvent>,
+    master_gain: Arc<AtomicU32>,
 ) {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_output(&device_id, &ctl, &hub, mode, latency, &stop)
+        run_output(&device_id, &ctl, &hub, mode, latency, &stop, &master_gain)
     }));
     ctl.set_peak(0.0);
     let err = match result {
@@ -806,5 +813,57 @@ pub fn output_thread_main(
                 error: Some(e),
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Rend un bloc constant et retourne la crête (l'EQ par défaut est neutre,
+    /// le rapport entre deux rendus ne dépend pas du filtrage).
+    fn peak_with(master: f32, ctl_gain: f32, ctl_mute: bool) -> f32 {
+        let ctl = OutputControl::new();
+        ctl.set_gain(ctl_gain);
+        ctl.set_mute(ctl_mute);
+        let master_gain = Arc::new(AtomicU32::new(master.to_bits()));
+        let mut proc = OutputProcessor::new(master_gain);
+        let input = vec![[0.8f32, -0.8f32]; 512];
+        let mut out = vec![[0.0f32; 2]; 512];
+        proc.process_block(&ctl, &input, &mut out);
+        out.iter().fold(0.0f32, |m, s| m.max(s[0].abs()).max(s[1].abs()))
+    }
+
+    #[test]
+    fn master_gain_attenuates_every_output_without_touching_output_gain() {
+        let full = peak_with(1.0, 0.8, false);
+        let half = peak_with(0.5, 0.8, false);
+        let silent = peak_with(0.0, 0.8, false);
+        assert!(full > 0.5, "crête attendue > 0.5, obtenu {full}");
+        assert!((half - full * 0.5).abs() < 1e-4, "half={half} full={full}");
+        assert_eq!(silent, 0.0);
+    }
+
+    #[test]
+    fn master_gain_follows_shared_state_changes() {
+        let ctl = OutputControl::new();
+        let master_gain = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+        let mut proc = OutputProcessor::new(master_gain.clone());
+        let input = vec![[0.6f32, 0.6f32]; 256];
+        let mut out = vec![[0.0f32; 2]; 256];
+        proc.process_block(&ctl, &input, &mut out);
+        let full = out[255][0].abs();
+        master_gain.store(0.25f32.to_bits(), Ordering::Relaxed);
+        proc.process_block(&ctl, &input, &mut out);
+        let quarter = out[255][0].abs();
+        // Les filtres ont eu le temps de se stabiliser : le rapport vaut 0.25.
+        assert!(
+            (quarter - full * 0.25).abs() < 1e-3,
+            "quarter={quarter} full={full}"
+        );
+        // Mute de sortie toujours prioritaire.
+        ctl.set_mute(true);
+        proc.process_block(&ctl, &input, &mut out);
+        assert_eq!(out[255][0], 0.0);
     }
 }

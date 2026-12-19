@@ -14,6 +14,9 @@ use std::sync::OnceLock;
 use std::thread::{self, JoinHandle};
 use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+};
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::Graphics::Gdi::{
     CreateBitmap, CreateDIBSection, DeleteObject, GetDC, ReleaseDC, BITMAPINFO, BITMAPINFOHEADER,
@@ -21,17 +24,18 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    ITaskbarList, Shell_NotifyIconW, TaskbarList, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD,
+    NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows, GetClassNameW,
-    GetCursorPos, GetMessageW, GetWindowTextW, GetWindowThreadProcessId, LoadIconW, PostMessageW,
-    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, ShowWindow,
-    TrackPopupMenuEx, TranslateMessage, HCURSOR, HICON, ICONINFO, IDI_APPLICATION, MF_SEPARATOR,
-    MF_STRING, MSG, SW_MINIMIZE, SW_RESTORE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
-    WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WNDCLASS_STYLES,
+    GetCursorPos, GetMessageW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, LoadIconW,
+    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
+    ShowWindow, TrackPopupMenuEx, TranslateMessage, HCURSOR, HICON, ICONINFO, IDI_APPLICATION,
+    MF_SEPARATOR, MF_STRING, MSG, SW_MINIMIZE, SW_RESTORE, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
+    WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WNDCLASS_STYLES,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,9 +89,8 @@ unsafe extern "system" fn enum_main_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
     true.into()
 }
 
-/// Réduit la fenêtre principale : l'application continue en arrière-plan
-/// (zone de notification, moteur audio) et la fenêtre reste accessible depuis
-/// la barre des tâches.
+/// Retire la fenêtre de la barre des tâches (elle n'apparaît plus que dans la
+/// zone de notification / icônes cachées).
 ///
 /// On minimise au niveau Win32 plutôt que de masquer la fenêtre
 /// (`ShowWindow(SW_HIDE)` ou `ViewportCommand::Visible(false)`) : avec
@@ -96,11 +99,48 @@ unsafe extern "system" fn enum_main_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
 /// boucle d'événements tourne à vide (100 % d'un cœur). Une fenêtre réduite
 /// reste visible au sens Win32 et continue de recevoir `WM_PAINT` ; comme
 /// l'application ne demande plus de repaint tant qu'elle est en arrière-plan,
-/// eframe se met en attente et ne consomme plus de CPU.
+/// eframe se met en attente et ne consomme plus de CPU. `ITaskbarList`
+/// `DeleteTab` la retire ensuite de la barre des tâches.
 pub fn minimize_window(hwnd: isize) {
     if hwnd != 0 {
         unsafe {
             let _ = ShowWindow(HWND(hwnd as _), SW_MINIMIZE);
+        }
+        hide_from_taskbar(hwnd);
+    }
+}
+
+/// Retire le bouton de la fenêtre de la barre des tâches.
+pub fn hide_from_taskbar(hwnd: isize) {
+    with_taskbar(hwnd, |tb, hwnd| unsafe {
+        let _ = tb.DeleteTab(hwnd);
+    });
+}
+
+/// Remet le bouton de la fenêtre dans la barre des tâches.
+pub fn show_in_taskbar(hwnd: isize) {
+    with_taskbar(hwnd, |tb, hwnd| unsafe {
+        let _ = tb.AddTab(hwnd);
+    });
+}
+
+fn with_taskbar(hwnd: isize, f: impl FnOnce(&ITaskbarList, HWND)) {
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        // Le thread UI peut déjà être dans un appartement COM (STA ou MTA) :
+        // on initialise seulement si nécessaire et on ne désinitialise que
+        // dans ce cas (`RPC_E_CHANGED_MODE` = déjà initialisé autrement).
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let initialized = hr.is_ok();
+        if let Ok(tb) = CoCreateInstance::<_, ITaskbarList>(&TaskbarList, None, CLSCTX_ALL) {
+            if tb.HrInit().is_ok() {
+                f(&tb, HWND(hwnd as _));
+            }
+        }
+        if initialized {
+            CoUninitialize();
         }
     }
 }
@@ -112,7 +152,9 @@ fn send_action(action: TrayAction) {
             unsafe {
                 match action {
                     TrayAction::Show => {
-                        // Restaure la fenêtre réduite et la met au premier plan.
+                        // Restaure la fenêtre réduite, la remet dans la barre
+                        // des tâches et la met au premier plan.
+                        show_in_taskbar(hwnd);
                         let _ = ShowWindow(HWND(hwnd as _), SW_RESTORE);
                         let _ = SetForegroundWindow(HWND(hwnd as _));
                     }
@@ -286,8 +328,15 @@ unsafe extern "system" fn wnd_proc(
 ) -> LRESULT {
     let taskbar_msg = TASKBAR_CREATED_MSG.load(Ordering::Relaxed);
     if taskbar_msg != 0 && msg == taskbar_msg {
-        // L'explorateur a redémarré : l'icône a disparu, on la recrée.
+        // L'explorateur a redémarré : l'icône a disparu, on la recrée et on
+        // retire à nouveau de la barre des tâches la fenêtre réduite.
         add_icon(hwnd);
+        if let Some((_, _, main_hwnd)) = ACTION_SINK.get() {
+            let main = *main_hwnd;
+            if main != 0 && unsafe { IsIconic(HWND(main as _)) }.as_bool() {
+                hide_from_taskbar(main);
+            }
+        }
         return LRESULT(0);
     }
     match msg {

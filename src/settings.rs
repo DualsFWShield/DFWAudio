@@ -143,6 +143,10 @@ pub struct Settings {
     pub capture_running: bool,
     pub source_tab: SourceTab,
     pub selected: Option<String>,
+    /// Volume master appliqué aux sorties (0..1, 1 = 0 dB).
+    pub master_volume: f32,
+    /// Mute master (sorties coupées, volume Windows inchangé).
+    pub master_mute: bool,
 }
 
 impl Default for Settings {
@@ -157,6 +161,8 @@ impl Default for Settings {
             capture_running: false,
             source_tab: SourceTab::File,
             selected: None,
+            master_volume: 1.0,
+            master_mute: false,
         }
     }
 }
@@ -164,6 +170,7 @@ impl Default for Settings {
 impl Settings {
     pub fn sanitize(&mut self) {
         self.live_gain_db = finite_or(self.live_gain_db, 0.0).clamp(-24.0, 24.0);
+        self.master_volume = finite_or(self.master_volume, 1.0).clamp(0.0, 1.0);
         for o in &mut self.outputs {
             o.settings.sanitize();
         }
@@ -264,6 +271,8 @@ mod tests {
             capture_running: true,
             source_tab: SourceTab::Live,
             selected: Some("sortie-b".into()),
+            master_volume: 0.6,
+            master_mute: true,
         }
     }
 
