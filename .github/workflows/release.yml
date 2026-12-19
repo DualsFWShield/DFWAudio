@@ -1,0 +1,90 @@
+name: Build et release
+
+# À chaque push sur main (ou master) : build, tests, puis publication d'une
+# release avec l'exécutable. Un tag « v* » publié donne une release portant
+# ce tag. Le workflow peut aussi être lancé à la main depuis l'onglet Actions.
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  workflow_dispatch:
+
+# Une seule publication à la fois par branche ou tag.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build Windows et release
+    runs-on: windows-latest
+
+    steps:
+      - name: Récupérer le code
+        uses: actions/checkout@v4
+
+      - name: Installer Rust (stable, MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-release
+
+      - name: Tests unitaires
+        # L'autotest audio réel (--self-test) exige des câbles virtuels
+        # installés sur la machine : il n'est pas exécuté sur le runner.
+        run: cargo test --lib --locked
+
+      - name: Build release
+        run: cargo build --release --locked
+
+      - name: Vérifier l'exécutable
+        shell: pwsh
+        run: |
+          $exe = "target/release/dfw-audio.exe"
+          if (-not (Test-Path $exe)) { throw "Exécutable introuvable : $exe" }
+          $mb = [math]::Round((Get-Item $exe).Length / 1MB, 2)
+          Write-Host "dfw-audio.exe : $mb Mo"
+          if ($mb -lt 1) { throw "Exécutable suspect (trop petit) : $mb Mo" }
+
+      - name: Déterminer le nom de la release
+        id: meta
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' |
+            Select-Object -First 1).Matches[0].Groups[1].Value
+          if (-not $version) { throw "Version introuvable dans Cargo.toml" }
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $tag = "${{ github.ref_name }}"
+            $name = "DFW Audio Router $tag"
+          } else {
+            # Un tag unique par build : v0.1.0-build.42
+            $tag = "v$version-build.${{ github.run_number }}"
+            $name = "DFW Audio Router v$version (build ${{ github.run_number }})"
+          }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "name=$name" >> $env:GITHUB_OUTPUT
+          "version=$version" >> $env:GITHUB_OUTPUT
+          Write-Host "Release : $name (tag $tag)"
+
+      - name: Publier la release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: ${{ steps.meta.outputs.name }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: target/release/dfw-audio.exe
+          body: |
+            Exécutable Windows 11 x64 autonome : téléchargez `dfw-audio.exe` ci-dessous et lancez-le. Aucune installation ni droits administrateur requis.
+
+            - Réglages sauvegardés automatiquement dans `%APPDATA%\DFWAudioRouter\settings.json`
+            - « Démarrer avec Windows » dans la colonne de gauche
+            - Capture « Tout le PC » (jeux, navigateur, Spotify…) dans Entrée live
