@@ -2,7 +2,9 @@
 
 Routeur audio natif **Windows 11** : l'audio est diffusé **simultanément sur plusieurs sorties**, chacune avec son propre volume, son égaliseur 3 bandes, ses filtres passe-haut / passe-bas, son décalage et sa polarité. La source peut être un fichier, une **entrée virtuelle** (câble virtuel installé ou loopback WASAPI) ou **« Tout le PC »** : jeux, navigateur, Spotify, toutes les applications.
 
-Les **réglages sont sauvegardés automatiquement** et restaurés au lancement, et l'option **« Démarrer avec Windows »** ouvre l'application à l'ouverture de session.
+Un **volume master** unique règle le niveau de la sortie par défaut de Windows : les touches de volume du clavier, les potentiomètres et le mélangeur Windows pilotent ce même volume. La fenêtre se **réduit en arrière-plan** (icône dans la zone de notification, le son continue) et l'application **se lance automatiquement à l'ouverture de session** si « Démarrer avec Windows » est activé.
+
+Les **réglages sont sauvegardés automatiquement** et restaurés au lancement.
 
 Application Rust autonome, sans navigateur ni dépendance externe. Le moteur parle directement à WASAPI (pas de cpal), l'interface est en egui/eframe. L'exécutable release pèse environ **5,5 Mo**.
 
@@ -25,22 +27,41 @@ L'exécutable est produit dans `target\release\dfw-audio.exe` et peut être lanc
 
 ## Utilisation
 
-1. **Ajoutez des sorties** : dans la colonne de gauche, cliquez sur `+` devant un casque, des haut-parleurs, un câble virtuel… Chaque sortie reçoit le même flux, avec ses propres réglages.
-2. **Choisissez une source** (onglet de la sortie sélectionnée) :
+1. **Volume master** (en haut de la colonne de gauche) : curseur 0–100 % et bouton **Muet** qui pilotent directement le volume de la sortie de lecture par défaut de Windows. Les touches de volume du clavier, les potentiomètres et le mélangeur Windows règlent ce même volume, et le curseur suit leurs changements en direct. Si la sortie par défaut change, le curseur suit la nouvelle sortie. Chaque sortie active garde ensuite son propre volume (étape 4).
+2. **Ajoutez des sorties** : dans la colonne de gauche, cliquez sur `+` devant un casque, des haut-parleurs, un câble virtuel… Chaque sortie reçoit le même flux, avec ses propres réglages.
+3. **Choisissez une source** (onglet de la sortie sélectionnée) :
    - **Fichier** : glissez-déposez un fichier ou cliquez sur « Ouvrir un fichier… » (MP3, WAV, FLAC, OGG Vorbis, AAC/M4A). Lecture, pause, déplacement dans la piste et lecture en boucle. Raccourcis : `Espace` lecture/pause, `←` / `→` ±5 s.
-   - **Entrée live › Tout le PC** (choix par défaut) : un clic sur « Démarrer la capture » et tout ce que joue l'ordinateur — jeux, navigateur, Spotify, lecteur vidéo, toutes les applications — est capté sur la **sortie par défaut de Windows**, puis rediffusé sur les sorties actives avec leurs réglages. Aucun réglage à faire dans les applications, aucun câble. Si la sortie par défaut change (casque branché, réglage Windows), la capture bascule toute seule. La ligne « Capture active » indique le périphérique réellement capté.
+   - **Entrée live › Tout le PC** (choix par défaut) : un clic sur « Démarrer la capture » et tout ce que jouent les applications — jeux, navigateur, Spotify, lecteur vidéo… — est capté (son rendu vers la **sortie par défaut de Windows**), puis rediffusé sur les sorties actives avec leurs réglages. DFW Audio Router est **exclu de la capture** : sa propre sortie n'est jamais recapturée, donc pas de boucle ni d'écho. Aucun réglage à faire dans les applications, aucun câble. Si la sortie par défaut change (casque branché, réglage Windows), la capture bascule toute seule. La ligne « Capture active » indique le périphérique réellement capté.
    - **Entrée live › autre source** : une entrée virtuelle détectée (Patchd Bus, Voicemod, VB-Cable…), le micro, ou le **loopback** d'une sortie précise (ce que les applications jouent sur *cette* sortie). Le son capté est rediffusé sur les sorties actives avec leurs réglages.
-3. **Réglez chaque sortie** : volume 0–150 %, mute, inversion de phase, EQ 3 bandes (grave 120 Hz, médium 1 kHz, aigu 8 kHz, ±12 dB), passe-haut 20 Hz–2 kHz, passe-bas 2–20 kHz, décalage 0–200 ms. Un VU-mètre indique le niveau de crête après traitement.
+4. **Réglez chaque sortie** : volume 0–150 %, mute, inversion de phase, EQ 3 bandes (grave 120 Hz, médium 1 kHz, aigu 8 kHz, ±12 dB), passe-haut 20 Hz–2 kHz, passe-bas 2–20 kHz, décalage 0–200 ms. Un VU-mètre indique le niveau de crête après traitement.
+
+### Enceintes + caisson de basses
+
+Pour envoyer le même son vers des enceintes et un caisson, chacun avec son propre traitement :
+
+1. Cliquez sur `+` devant **chacune des deux sorties** (enceintes et caisson) et vérifiez qu'elles sont toutes deux cochées comme sorties actives.
+2. Choisissez une source : **Fichier** (ouvrez un morceau) ou **Entrée live › Tout le PC** puis « Démarrer la capture ». Les deux sorties reçoivent le même flux.
+3. Sélectionnez le **caisson** dans « Sorties actives » : montez le **passe-bas** (80–120 Hz selon le caisson) pour ne lui envoyer que les graves, puis ajustez son volume, son **délai** (0–200 ms) et sa polarité pour le caler sur les enceintes.
+4. Sélectionnez les **enceintes** : activez un **passe-haut** (par ex. 80 Hz) pour ne pas leur envoyer les graves déjà confiés au caisson, et affinez l'égaliseur 3 bandes et le volume.
+5. Le **volume master** règle l'ensemble d'un seul geste (touches du clavier ou curseur) ; les volumes de chaque sortie restent indépendants pour équilibrer caisson et enceintes.
+
+Le délai d'une sortie retarde son propre signal : si le caisson est physiquement plus proche de vous que les enceintes, retardez le caisson de quelques millisecondes pour que graves et aigus arrivent ensemble ; s'il est plus loin, retardez plutôt les enceintes.
+
+### Arrière-plan, zone de notification et fermeture
+
+- La **croix de fermeture** (ou le bouton de réduction de Windows) **réduit** la fenêtre : l'application continue de tourner en arrière-plan, l'audio et la capture aussi. Dans cet état, l'interface ne se redessine plus et la consommation CPU est quasi nulle.
+- Une **icône « DFW Audio Router »** apparaît dans la zone de notification (à côté de l'horloge) : un **clic gauche** rouvre la fenêtre au premier plan, un **clic droit** ouvre le menu **« Ouvrir DFW Audio Router »** / **« Quitter »**. La fenêtre peut aussi être restaurée depuis la barre des tâches.
+- **Quitter** (menu de l'icône) est la seule façon d'arrêter réellement l'application : elle enregistre les réglages, arrête le moteur audio et retire l'icône. `Alt+F4` sur la fenêtre la réduit simplement, comme la croix.
 
 ### Réglages sauvegardés
 
-Tous les réglages sont enregistrés automatiquement (moins d'une seconde après le dernier changement, et à la fermeture) dans :
+Tous les réglages sont enregistrés automatiquement (moins d'une seconde après le dernier changement, dès que la fenêtre passe en arrière-plan et avant de quitter) dans :
 
 ```
 %APPDATA%\DFWAudioRouter\settings.json
 ```
 
-Sont conservés : modes de latence et de flux, lecture en boucle, gain d'entrée, sorties actives dans leur ordre avec tous leurs réglages (volume, mute, EQ, filtres, décalage, polarité), les sorties en échec en attente de « Réessayer », la dernière source choisie, l'onglet affiché et la sortie sélectionnée. Si la capture était active à la fermeture, elle est relancée automatiquement au démarrage suivant.
+Sont conservés : modes de latence et de flux, lecture en boucle, gain d'entrée, sorties actives dans leur ordre avec tous leurs réglages (volume, mute, EQ, filtres, décalage, polarité), les sorties en échec en attente de « Réessayer », la dernière source choisie, l'onglet affiché et la sortie sélectionnée. Si la capture était active à la fermeture, elle est relancée automatiquement au démarrage suivant. Le volume master n'y figure pas : c'est celui de Windows, qui le mémorise déjà pour chaque sortie.
 
 Au lancement, les sorties enregistrées sont recréées avec leurs réglages ; si un périphérique est absent (débranché), il apparaît dans « À réessayer » et peut être réactivé d'un clic une fois rebranché. Pour repartir de zéro, supprimez simplement le fichier `settings.json`. Le fichier est écrit de façon atomique (fichier temporaire puis renommage) et un JSON corrompu ou modifié à la main est toléré : les valeurs manquantes reprennent leur défaut, les valeurs hors bornes sont ramenées dans les limites.
 
@@ -52,7 +73,7 @@ En bas de la colonne de gauche, l'interrupteur **« Démarrer avec Windows »** 
 HKCU\Software\Microsoft\Windows\CurrentVersion\Run   valeur « DFWAudioRouter »
 ```
 
-Aucun droit administrateur n'est requis et rien n'est installé comme service. La valeur contient le chemin de l'exécutable courant entre guillemets : si vous déplacez `dfw-audio.exe`, désactivez puis réactivez l'interrupteur pour mettre le chemin à jour. Avec les réglages restaurés (dont la capture « Tout le PC » relancée), l'application est prête dès l'ouverture de session.
+Aucun droit administrateur n'est requis et rien n'est installé comme service. La valeur contient le chemin de l'exécutable courant entre guillemets : si vous déplacez `dfw-audio.exe`, désactivez puis réactivez l'interrupteur pour mettre le chemin à jour. Avec les réglages restaurés (dont la capture « Tout le PC » relancée), l'application est prête dès l'ouverture de session ; la réduire la laisse tourner en arrière-plan sans consommer de CPU.
 
 ### Modes de flux et de latence (barre supérieure)
 
@@ -66,7 +87,7 @@ Windows n'autorise pas une application ordinaire à créer un pilote audio noyau
 
 - les **entrées virtuelles** (Patchd Bus, Voicemod, VB-Cable…) sont détectées et listées dans « Entrée live » ;
 - le **loopback WASAPI** de n'importe quelle sortie permet de récupérer le mix Windows d'un périphérique sans câble supplémentaire ;
-- **« Tout le PC »** est un loopback de la sortie de lecture par défaut de Windows, avec suivi automatique de ce défaut (sondé toutes les ~0,9 s) : il capte le mix de toutes les applications sans rien configurer.
+- **« Tout le PC »** utilise la **capture par processus** de Windows (`ActivateAudioInterfaceAsync` en mode loopback de processus, `PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE`) : il capte l'audio de toutes les applications rendu vers la sortie de lecture par défaut, **sauf DFW Audio Router et ses processus enfants**. Sa propre sortie n'est donc jamais recapturée, même en diffusant vers la sortie par défaut. La sortie par défaut est suivie automatiquement (sondée toutes les ~0,9 s) ; si Windows refuse la capture par processus (version ancienne ou pilote), l'application se replie automatiquement sur le loopback classique de la sortie par défaut.
 
 ## Architecture
 
@@ -74,7 +95,9 @@ Windows n'autorise pas une application ordinaire à créer un pilote audio noyau
 - `Hub` : tampon circulaire partagé de 2 s ; un curseur de lecture par sortie (les horloges des cartes ne se bloquent jamais entre elles). Le décodeur de fichier cale sa production sur la sortie la plus lente. En entrée live, une marge absorbe la gigue.
 - Une thread WASAPI par sortie, en mode événementiel, priorité MMCSS « Pro Audio » et `AVRT_PRIORITY_HIGH`. Chaîne par sortie : passe-haut → EQ → passe-bas → délai → polarité → gain. En mode partagé, le moteur remplit tout l'espace libre ; en mode exclusif événementiel (`GetCurrentPadding` y renvoie toujours la taille du tampon), il pré-remplit le tampon puis réécrit une période à chaque événement.
 - Fichiers : décodage Symphonia, rééchantillonnage Catmull-Rom à état vers 48 kHz.
-- Entrées live : capture WASAPI (périphérique ou loopback), rééchantillonnage, gain d'entrée, poussée dans le `Hub`. En mode « Tout le PC », la session est recréée sans interruption visible dès que la sortie par défaut change.
+- Entrées live : capture WASAPI (périphérique ou loopback), rééchantillonnage, gain d'entrée, poussée dans le `Hub`. En mode « Tout le PC », la capture par processus exclut le PID courant et son arbre, et la session est recréée sans interruption visible dès que la sortie par défaut change.
+- Volume master : `IAudioEndpointVolume` de la sortie de lecture par défaut. Le curseur écrit `SetMasterVolumeLevelScalar` / `SetMute` ; les changements venus de l'extérieur (touches clavier, potentiomètres, mélangeur Windows) sont reçus par `RegisterControlChangeNotify`, avec un sondage de repli et un suivi du changement de sortie par défaut. Windows applique lui-même l'atténuation : le moteur audio n'ajoute aucun gain master (pas de double atténuation) et le volume n'est pas dupliqué dans `settings.json`.
+- Zone de notification : `Shell_NotifyIconW` sur un thread dédié (fenêtre cachée, recréation de l'icône si l'explorateur redémarre), menu Ouvrir / Quitter. La croix réduit la fenêtre (`ShowWindow(SW_MINIMIZE)`) ; en arrière-plan, l'application ne demande plus de repaint, eframe se met en attente et le CPU reste quasi nul, tandis que le moteur audio continue dans ses threads.
 - Réglages : `serde` / `serde_json` dans `%APPDATA%\DFWAudioRouter\settings.json`. L'interface compare un instantané de l'état courant à chaque image (ce qui couvre aussi les curseurs, sans plomberie par contrôle) et écrit après 0,7 s de calme, plus une dernière écriture à la fermeture.
 - Démarrage avec Windows : API Registre (`RegOpenKeyExW`, `RegSetValueExW`, `RegDeleteValueW`) sur `HKCU\...\Run`, sans admin.
 
@@ -89,10 +112,13 @@ src/
   settings.rs        sauvegarde / restauration JSON des réglages
   autostart.rs       démarrage avec Windows (registre HKCU)
   selftest.rs        autotest audio réel
+  tray.rs            icône de la zone de notification, menu Ouvrir / Quitter, réduction
+  icon.rs            pixel art 32×32 (icône de fenêtre et de la zone de notification)
   audio/
     devices.rs       énumération WASAPI, détection des périphériques virtuels, sortie par défaut
     output.rs        thread de sortie, modes partagé/exclusif, traitements
-    capture.rs       capture micro / entrée virtuelle / loopback / « Tout le PC »
+    capture.rs       capture micro / entrée virtuelle / loopback / « Tout le PC » (par processus)
+    system_volume.rs volume master synchronisé avec le volume Windows (IAudioEndpointVolume)
     format.rs        formats WAVEFORMATEX, conversions f32/i16
   ui/                interface egui (thème, widgets, vues)
 examples/            sondes de diagnostic (list_devices, exclusive_probe)
@@ -107,11 +133,13 @@ cargo test --lib                 # 29 tests unitaires (filtres, hub, rééchanti
 cargo run -- --self-test         # autotest audio réel (build debug : sortie console)
 ```
 
-L'autotest utilise de préférence trois câbles virtuels (par ex. Patchd Cable 1–3) et vérifie : multi-sorties avec gains indépendants, passe-haut appliqué à une seule sortie, informations de latence, boucle loopback → hub → sortie, **capture « Tout le PC » → hub → sortie** (un moteur joue sur la sortie par défaut, un second capture), décodage d'un WAV 44,1 kHz mono, et tente le mode exclusif (informatif). Il écrit son rapport dans `selftest-report.txt` et retourne 0 si les tests bloquants passent.
+L'autotest utilise de préférence trois câbles virtuels (par ex. Patchd Cable 1–3) et vérifie : multi-sorties avec gains indépendants, passe-haut appliqué à une seule sortie, informations de latence, boucle loopback → hub → sortie, **capture « Tout le PC » → hub → sortie** (le processus de l'autotest joue une sinusoïde sur la sortie par défaut, un processus auxiliaire capture « Tout le PC » et rediffuse — nécessaire puisque la capture exclut le processus de capture et ses descendants), décodage d'un WAV 44,1 kHz mono, et tente le mode exclusif (informatif). Il écrit son rapport dans `selftest-report.txt` et retourne 0 si les tests bloquants passent.
 
 > En build **release**, l'exécutable est compilé en sous-système Windows (pas de console) : `dfw-audio.exe --self-test` travaille sans rien afficher mais écrit toujours `selftest-report.txt` et renvoie le code de sortie. Utilisez le build debug pour voir le détail à l'écran.
 
-Dernier résultat sur le PC de développement (sorties Patchd Cable 1–3, sortie par défaut Patchd Desktop) : volumes indépendants, passe-haut, loopback, « Tout le PC » (crête 0,37 captée sur la sortie par défaut), décodage 44,1 kHz et mode exclusif (période 2 ms, crête 0.315) validés. Côté réglages : restauration vérifiée au lancement (sorties, gains, EQ, HPF, latence, capture relancée), sauvegarde automatique après arrêt de la capture, et interrupteur « Démarrer avec Windows » testé dans les deux sens (valeur `Run` ajoutée puis retirée).
+Dernier résultat sur le PC de développement (sorties Patchd Cable 1–3, sortie par défaut Patchd Desktop) : volumes indépendants, passe-haut, loopback, « Tout le PC » (crête 0,400 captée et rediffusée, le processus de capture étant exclu), décodage 44,1 kHz et mode exclusif (période 2 ms, crête 0.315) validés. Côté réglages : restauration vérifiée au lancement (sorties, gains, EQ, HPF, latence, capture relancée), sauvegarde automatique après arrêt de la capture, et interrupteur « Démarrer avec Windows » testé dans les deux sens (valeur `Run` ajoutée puis retirée).
+
+Volume master et arrière-plan vérifiés en réel : curseur → endpoint Windows, changement externe (touches Volume− / Volume+) suivi par callback et reflété par le curseur même après réduction, mute, restauration du volume d'origine ; croix et bouton de réduction natif → fenêtre réduite avec **0,000 s de CPU sur 3 s** (thread principal au repos, moteur audio actif), restauration par clic sur l'icône ou la barre des tâches, « Quitter » depuis le menu de l'icône (fenêtre réduite) → arrêt propre, icône retirée. L'icône est recréée automatiquement si l'explorateur redémarre (message `TaskbarCreated`).
 
 ## Intégration continue et releases
 
@@ -137,10 +165,12 @@ Chaque `git push` publie ensuite une nouvelle release. Pour versionner propremen
 ## Limites connues
 
 - Windows 11 uniquement (WASAPI).
-- « Tout le PC » capte la **sortie par défaut** de Windows : un son forcé en mode exclusif par une autre application, ou envoyé vers une autre sortie, n'en fait pas partie (choisissez alors le loopback de cette sortie précise). Sans périphérique de lecture par défaut, la capture affiche une erreur explicite.
+- « Tout le PC » capte le son rendu vers la **sortie par défaut** de Windows, en excluant DFW Audio Router lui-même : un son forcé en mode exclusif par une autre application, ou envoyé vers une autre sortie, n'en fait pas partie (choisissez alors le loopback de cette sortie précise). Sans périphérique de lecture par défaut, la capture affiche une erreur explicite.
+- Le volume master est celui de la sortie de lecture par défaut de Windows : il agit sur tout ce que Windows envoie à cette sortie, pas seulement sur DFW Audio Router. Les volumes propres à chaque sortie (0–150 %) restent disponibles pour équilibrer les enceintes, le caisson, etc.
 - Une seule source à la fois : un fichier **ou** une entrée live, pas les deux simultanément. La lecture d'un fichier n'est pas reprise au redémarrage (seuls les réglages et la capture le sont) ; un fichier s'ouvre à nouveau via « Ouvrir un fichier… » ou le glisser-déposer.
 - Les réglages sont liés aux identifiants des périphériques : un périphérique débranché au lancement reste dans « À réessayer » jusqu'à un clic sur « Réessayer » après rebranchement.
-- « Démarrer avec Windows » ouvre la fenêtre à l'ouverture de session (pas de démarrage en arrière-plan) ; les réglages sont restaurés et la capture relancée si elle était active.
+- « Démarrer avec Windows » ouvre la fenêtre à l'ouverture de session (pas de démarrage en arrière-plan) ; les réglages sont restaurés et la capture relancée si elle était active. La réduire ensuite la met en arrière-plan sans consommer de CPU.
+- La fenêtre réduite en arrière-plan ne rafraîchit plus l'interface : un éventuel message d'erreur du moteur (sortie perdue, capture interrompue) n'est affiché qu'à la réouverture de la fenêtre ; le moteur audio, lui, continue de tourner.
 - Les fréquences de l'égaliseur sont fixes (120 Hz / 1 kHz / 8 kHz) ; le décalage est limité à 200 ms.
 - Le mode exclusif dépend du pilote de la carte ; en cas de refus, le mode partagé reste disponible.
 - L'« entrée virtuelle » repose sur les câbles virtuels déjà installés ou sur le loopback ; l'application n'installe aucun pilote.

@@ -275,9 +275,11 @@ pub fn run_selftest() -> i32 {
     }
 
     // ---------------------------------------------------------------- 2b. Capture « Tout le PC »
-    // Un moteur joue sur la sortie par défaut de Windows (comme le ferait
-    // Spotify ou un navigateur) ; un second moteur capture « Tout le PC » et
-    // rediffuse sur o3.
+    // Un processus joue la sinusoïde sur la sortie par défaut de Windows
+    // (comme le ferait Spotify ou un navigateur) ; un processus auxiliaire
+    // capture « Tout le PC » et rediffuse sur o3. La capture par processus
+    // excluant le processus de capture ET ses descendants, le son de test doit
+    // être joué par le processus parent (l'autotest), pas par le même processus.
     {
         let default_out = render.iter().find(|d| d.is_default).cloned();
         let Some(def) = default_out else {
@@ -285,56 +287,78 @@ pub fn run_selftest() -> i32 {
             failures += 1;
             return finish(lines, failures);
         };
-        let result = (|| -> Result<(f32, Option<crate::audio::capture::CaptureInfo>, Vec<String>), String> {
+        let result = (|| -> Result<(f32, String, bool, Vec<String>, u64), String> {
             let mut src_engine = Engine::new();
-            let mut cap_engine = Engine::new();
             let out = src_engine.start_output(def.id.clone())?;
             out.set_gain(1.0);
-            let hub = src_engine.hub.clone();
-            let cap_out = cap_engine.start_output(o3.id.clone())?;
-            cap_out.set_gain(1.0);
-            cap_engine.start_capture(CaptureTarget::System)?;
-            thread::sleep(Duration::from_millis(300));
             let target = src_engine.latency.target_frames();
+            let hub = src_engine.hub.clone();
             // Comme le fait l'interface avant de lire un fichier : sans cela le
             // hub reste en mode repos et `feed_sine` attendrait indéfiniment.
             hub.reset(SourceMode::File, 0);
-            let feeder = thread::spawn(move || feed_sine(&hub, 440.0, 0.4, 1800, target));
-            thread::sleep(Duration::from_millis(1400));
-            let peak = cap_out.peak();
-            let info = cap_engine.capture_info();
+            let result_path = std::env::temp_dir().join("dfw_audio_selftest_capture.txt");
+            let _ = std::fs::remove_file(&result_path);
+            // Le son de test dure plus longtemps que la fenêtre de mesure du
+            // processus auxiliaire, pour couvrir son temps de démarrage.
+            let feeder = thread::spawn(move || feed_sine(&hub, 440.0, 0.4, 3600, target));
+            thread::sleep(Duration::from_millis(200));
+            let exe = std::env::current_exe()
+                .map_err(|e| format!("exécutable courant introuvable : {e}"))?;
+            let mut child = std::process::Command::new(exe)
+                .arg("--self-test-capture")
+                .arg(&o3.id)
+                .arg(&result_path)
+                .spawn()
+                .map_err(|e| format!("lancement du processus de capture : {e}"))?;
+            let status = child
+                .wait()
+                .map_err(|e| format!("attente du processus de capture : {e}"))?;
             feeder.join().ok();
-            let mut errs = drain_errors(&src_engine);
-            errs.extend(drain_errors(&cap_engine));
-            cap_engine.shutdown();
             src_engine.shutdown();
-            Ok((peak, info, errs))
+            let text = std::fs::read_to_string(&result_path).unwrap_or_default();
+            let _ = std::fs::remove_file(&result_path);
+            if !status.success() {
+                return Err(format!(
+                    "processus de capture terminé avec {:?} : {}",
+                    status.code(),
+                    text.replace('\n', " ; ")
+                ));
+            }
+            let mut peak = 0.0f32;
+            let mut frames = 0u64;
+            let mut info = String::from("aucune info de capture");
+            let mut system = false;
+            let mut errs = Vec::new();
+            for line in text.lines() {
+                if let Some(v) = line.strip_prefix("peak=") {
+                    peak = v.parse().unwrap_or(0.0);
+                } else if let Some(v) = line.strip_prefix("frames=") {
+                    frames = v.parse().unwrap_or(0);
+                } else if let Some(v) = line.strip_prefix("err=") {
+                    errs.push(v.to_string());
+                } else if let Some(v) = line.strip_prefix("info=") {
+                    info = v.to_string();
+                } else if let Some(v) = line.strip_prefix("hassystem=") {
+                    system = v == "true";
+                } else if let Some(v) = line.strip_prefix("fatal=") {
+                    return Err(v.to_string());
+                }
+            }
+            Ok((peak, info, system, errs, frames))
         })();
         match result {
-            Ok((peak, info, errs)) => {
+            Ok((peak, info, system, errs, frames)) => {
                 log(
                     &mut lines,
                     format!(
-                        "Tout le PC : sortie par défaut « {} » -> crête ressortie = {:.3} | {}",
-                        def.name,
-                        peak,
-                        match &info {
-                            Some(i) => format!(
-                                "{} · {} · tampon {} ms · {}",
-                                i.device_name,
-                                i.format_label,
-                                i.buffer_ms,
-                                if i.is_system { "mode système" } else { "mode inattendu" }
-                            ),
-                            None => "aucune info de capture".into(),
-                        }
+                        "Tout le PC : sortie par défaut « {} » -> crête ressortie = {:.3} ({} frames captées) | {}",
+                        def.name, peak, frames, info
                     ),
                 );
                 for e in &errs {
                     log(&mut lines, format!("ERREUR capture Tout le PC : {e}"));
                 }
-                let info_ok = info.as_ref().map(|i| i.is_system).unwrap_or(false);
-                if peak > 0.03 && info_ok && errs.is_empty() {
+                if peak > 0.03 && system && errs.is_empty() {
                     log(&mut lines, "PASS capture « Tout le PC » -> hub -> sortie");
                 } else {
                     log(&mut lines, "FAIL capture « Tout le PC »");
@@ -434,6 +458,65 @@ pub fn run_selftest() -> i32 {
 
     let _ = LatencyMode::Balanced; // les modes sont couverts par les tests unitaires
     finish(lines, failures)
+}
+
+/// Processus auxiliaire de l'autotest « Tout le PC » : capture le son des
+/// autres applications (dont le processus parent qui joue la sinusoïde),
+/// rediffuse le résultat sur la sortie `out_id` et écrit la crête mesurée dans
+/// `result_path`. Retourne 0 si la mesure a pu être écrite.
+pub fn run_capture_helper(out_id: &str, result_path: &std::path::Path) -> i32 {
+    let mut out: Vec<String> = Vec::new();
+    let outcome = (|| -> Result<(), String> {
+        let mut engine = Engine::new();
+        let ctl = engine.start_output(out_id.to_string())?;
+        ctl.set_gain(1.0);
+        engine.start_capture(CaptureTarget::System)?;
+        // Laisse la capture et la sortie démarrer, puis relève la crête la
+        // plus haute observée : le VU-mètre redescend après chaque crête, une
+        // lecture unique en fin de fenêtre ne verrait que la décroissance.
+        let mut peak = 0.0f32;
+        for _ in 0..22 {
+            thread::sleep(Duration::from_millis(90));
+            peak = peak.max(ctl.peak());
+        }
+        let frames = engine.hub.snapshot().write_frame;
+        let info = engine.capture_info();
+        let errs = drain_errors(&engine);
+        engine.shutdown();
+        out.push(format!("peak={peak:.4}"));
+        out.push(format!("frames={frames}"));
+        out.push(format!("errs={}", errs.len()));
+        for e in errs {
+            out.push(format!("err={e}"));
+        }
+        out.push(format!(
+            "hassystem={}",
+            info.as_ref().map(|i| i.is_system).unwrap_or(false)
+        ));
+        out.push(format!(
+            "info={}",
+            match &info {
+                Some(i) => format!(
+                    "{} · {} · tampon {} ms · {}",
+                    i.device_name,
+                    i.format_label,
+                    i.buffer_ms,
+                    if i.is_system { "mode système" } else { "mode inattendu" }
+                ),
+                None => "aucune info de capture".into(),
+            }
+        ));
+        Ok(())
+    })();
+    let code = match outcome {
+        Ok(()) => 0,
+        Err(e) => {
+            out.push(format!("fatal={e}"));
+            1
+        }
+    };
+    let _ = std::fs::write(result_path, out.join("\n"));
+    code
 }
 
 fn finish(mut lines: Vec<String>, failures: usize) -> i32 {

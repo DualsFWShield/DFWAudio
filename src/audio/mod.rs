@@ -4,6 +4,7 @@ pub mod capture;
 pub mod devices;
 pub mod format;
 pub mod output;
+pub mod system_volume;
 
 use windows::core::HRESULT;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};

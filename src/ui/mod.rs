@@ -6,12 +6,14 @@ mod widgets;
 use crate::audio::capture::CaptureTarget;
 use crate::audio::devices::{enumerate_devices, DeviceInfo, Flow};
 use crate::audio::output::{LatencyMode, OutputControl, StreamMode, MAX_GAIN};
+use crate::audio::system_volume::MasterVolume;
 use crate::autostart;
 use crate::decoder::file_extension;
 use crate::engine::{Engine, EngineEvent};
 use crate::filter::{HPF_MAX_HZ, HPF_MIN_HZ, LPF_MAX_HZ, LPF_MIN_HZ};
 use crate::hub::SourceMode;
 use crate::settings::{OutputEntry, OutputSettings, Settings, SourceTab};
+use crate::tray::{Tray, TrayAction};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Label, Layout,
@@ -84,6 +86,17 @@ pub struct App {
     last_saved: Option<Settings>,
     /// Depuis quand les réglages courants diffèrent de `last_saved`.
     save_dirty_since: Option<Instant>,
+    /// Volume master : volume de la sortie par défaut de Windows, suivi en direct.
+    master: MasterVolume,
+    /// Icône de la zone de notification (menu Ouvrir / Quitter).
+    tray: Option<Tray>,
+    /// Fenêtre réduite en arrière-plan (zone de notification, le moteur continue).
+    hidden: bool,
+    /// Fermeture réelle demandée (menu « Quitter » de la zone de notification).
+    quit_requested: bool,
+    shutdown_done: bool,
+    /// Handle Win32 de la fenêtre principale (0 si introuvable).
+    main_hwnd: isize,
 }
 
 impl App {
@@ -141,9 +154,89 @@ impl App {
             pending_restore,
             last_saved: None,
             save_dirty_since: None,
+            master: MasterVolume::start(),
+            tray: None,
+            hidden: false,
+            quit_requested: false,
+            shutdown_done: false,
+            main_hwnd: 0,
         };
+        let main_hwnd = crate::tray::find_main_window();
+        app.main_hwnd = main_hwnd;
+        app.tray = Some(Tray::start(cc.egui_ctx.clone(), main_hwnd));
         app.request_devices(true);
         app
+    }
+
+    /// Enregistre tout de suite les réglages s'ils diffèrent de la dernière
+    /// sauvegarde (utilisé avant de masquer la fenêtre et avant de quitter).
+    fn save_if_dirty(&mut self) {
+        if self.pending_restore.is_some() {
+            return;
+        }
+        let snap = self.current_settings();
+        if self.last_saved.as_ref() != Some(&snap) {
+            self.write_settings(&snap);
+        }
+    }
+
+    /// Zone de notification et fermeture : la croix masque la fenêtre dans la
+    /// zone de notification (l'application et le moteur audio continuent), seul
+    /// le menu « Quitter » de l'icône arrête réellement l'application.
+    fn handle_window_state(&mut self, ctx: &egui::Context) {
+        let mut show = false;
+        let mut quit = false;
+        if let Some(tray) = &self.tray {
+            while let Some(action) = tray.try_recv() {
+                match action {
+                    TrayAction::Show => show = true,
+                    TrayAction::Quit => quit = true,
+                }
+            }
+        }
+        if quit {
+            self.quit_requested = true;
+        }
+        if self.quit_requested {
+            if !self.shutdown_done {
+                self.shutdown_done = true;
+                // Dernière sauvegarde avant l'arrêt réel du moteur.
+                self.save_if_dirty();
+                self.engine.shutdown();
+                // Retire l'icône de la zone de notification.
+                self.tray = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            return;
+        }
+        let minimized = ctx.input(|i| i.viewport().minimized);
+        let close_requested = ctx.input(|i| i.viewport().close_requested());
+        let was_hidden = self.hidden;
+        if show {
+            // La fenêtre a déjà été restaurée par le thread de la zone de
+            // notification ; on lui rend simplement le focus clavier.
+            self.hidden = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        } else if was_hidden && minimized == Some(false) {
+            // Fenêtre restaurée directement depuis la barre des tâches.
+            self.hidden = false;
+        } else if !was_hidden && minimized == Some(true) && !close_requested {
+            // Réduction par le bouton natif : même mode arrière-plan que la
+            // croix (l'interface cesse de se redessiner, CPU quasi nul).
+            self.hidden = true;
+            self.save_if_dirty();
+        }
+        if close_requested && !self.hidden {
+            // La croix réduit la fenêtre : l'application et le moteur audio
+            // continuent en arrière-plan (zone de notification / barre des
+            // tâches). Seul « Quitter » dans le menu de l'icône arrête l'app.
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.hidden = true;
+            crate::tray::minimize_window(self.main_hwnd);
+            // Aucun update tant que la fenêtre est réduite : on enregistre
+            // tout de suite les derniers réglages modifiés.
+            self.save_if_dirty();
+        }
     }
 
     // ------------------------------------------------------------ utilitaires
@@ -702,7 +795,68 @@ impl App {
             });
     }
 
+    /// Volume master : volume de la sortie de lecture par défaut de Windows.
+    /// Les touches de volume du clavier, les potentiomètres et le mélangeur
+    /// Windows pilotent ce même volume, et le curseur le pilote aussi.
+    fn master_card(&mut self, ui: &mut Ui) {
+        let available = self.master.available();
+        let volume = self.master.volume();
+        let muted = self.master.is_muted();
+        let full_name = self.master.device_name();
+        let device = match full_name.rfind(" (") {
+            Some(p) if full_name.ends_with(')') && p > 0 => full_name[..p].to_string(),
+            _ => full_name.clone(),
+        };
+        card(ACCENT, false).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            section_label(ui, "Volume master");
+            ui.add_space(1.0);
+            ui.horizontal(|ui| {
+                let big = if muted {
+                    "Muet".to_string()
+                } else {
+                    format!("{:.0} %", (volume * 100.0).round())
+                };
+                ui.label(
+                    RichText::new(big)
+                        .size(23.0)
+                        .color(if muted { DIM } else { TEXT })
+                        .strong(),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if small_chip(ui, if muted { "Réactiver" } else { "Muet" }, muted, WARN)
+                        .on_hover_text(
+                            "Coupe le son de la sortie par défaut de Windows (même mute que le système).",
+                        )
+                        .clicked()
+                    {
+                        self.master.toggle_mute();
+                    }
+                });
+            });
+            let w = ui.available_width();
+            let mut v = volume;
+            ui.add_enabled_ui(available, |ui| {
+                slider(ui, &mut v, SliderSpec::linear(0.0, 1.0, 1.0), ACCENT, w, 28.0);
+            });
+            if available && (v - volume).abs() > 1e-4 {
+                self.master.set_volume(v);
+            }
+            ui.add_space(1.0);
+            let hint = if available {
+                format!(
+                    "{device} · touches de volume, potentiomètres et mélangeur Windows règlent ce volume. Chaque sortie garde son propre volume ci-dessous."
+                )
+            } else {
+                "Aucune sortie de lecture par défaut détectée pour le moment.".to_string()
+            };
+            ui.add(Label::new(RichText::new(hint).size(10.5).color(DIM)).wrap());
+        });
+        ui.add_space(10.0);
+    }
+
     fn sidebar_content(&mut self, ui: &mut Ui) {
+        self.master_card(ui);
         section_label(ui, &format!("Sorties actives · {}", self.order.len()));
         ui.add_space(2.0);
 
@@ -975,7 +1129,7 @@ impl App {
                         ui.label(RichText::new("Démarrer avec Windows").size(12.5).color(TEXT));
                         ui.add(
                             Label::new(
-                                RichText::new("Ouvre l'application à l'ouverture de session et restaure les réglages.")
+                                RichText::new("Ouvre l'application à l'ouverture de session et restaure les réglages. La croix réduit ensuite la fenêtre en arrière-plan.")
                                     .size(10.5)
                                     .color(DIM),
                             )
@@ -993,6 +1147,15 @@ impl App {
             RichText::new("Les réglages sont appliqués en direct et sauvegardés automatiquement.")
                 .size(10.5)
                 .color(DIM),
+        );
+        ui.add_space(2.0);
+        ui.add(
+            Label::new(
+                RichText::new("La croix réduit la fenêtre : le son continue en arrière-plan. Clic sur l'icône de la zone de notification pour rouvrir, clic droit › Quitter pour arrêter l'application.")
+                    .size(10.5)
+                    .color(DIM),
+            )
+            .wrap(),
         );
     }
 
@@ -1945,7 +2108,7 @@ impl App {
         // Description du choix courant
         let (desc, is_virtual, is_system) = match &current {
             Some(CaptureTarget::System) => (
-                "Tout le PC : capture le mix de la sortie par défaut de Windows (jeux, navigateur, Spotify, toutes les applications) et le rediffuse sur les sorties actives. Si vous changez de sortie par défaut, la capture suit automatiquement."
+                "Tout le PC : capture le son de toutes les applications rendu vers la sortie par défaut de Windows (jeux, navigateur, Spotify…), en excluant DFW Audio Router lui-même pour ne jamais recapturer sa propre sortie, puis le rediffuse sur les sorties actives. Si vous changez de sortie par défaut, la capture suit automatiquement."
                     .to_string(),
                 false,
                 true,
@@ -2087,7 +2250,7 @@ impl App {
         ui.add_space(2.0);
         ui.add(
             Label::new(
-                RichText::new("« Tout le PC » capte directement le son de toutes les applications (jeux, navigateur, Spotify…) sur la sortie par défaut de Windows, sans câble ni réglage dans les applications. Entrée virtuelle : sélectionnez un bus ou câble virtuel (Patchd, Voicemeeter, VB-Cable…), puis envoyez-y le son d'une autre application (sortie audio de cette appli, ou lecture via le câble). Windows interdit à une application ordinaire de créer un pilote audio noyau : les entrées virtuelles déjà installées sur ce PC sont détectées automatiquement.")
+                RichText::new("« Tout le PC » capte directement le son de toutes les applications (jeux, navigateur, Spotify…) rendu vers la sortie par défaut de Windows, sans câble ni réglage dans les applications, et sans recapturer le son déjà réémis par DFW Audio Router. Entrée virtuelle : sélectionnez un bus ou câble virtuel (Patchd, Voicemeeter, VB-Cable…), puis envoyez-y le son d'une autre application (sortie audio de cette appli, ou lecture via le câble). Windows interdit à une application ordinaire de créer un pilote audio noyau : les entrées virtuelles déjà installées sur ce PC sont détectées automatiquement.")
                     .size(11.0)
                     .color(DIM),
             )
@@ -2135,6 +2298,16 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_window_state(ctx);
+        if self.quit_requested {
+            return;
+        }
+        if self.hidden {
+            // Fenêtre réduite en arrière-plan : le moteur audio continue dans
+            // ses propres threads. On ne redessine rien et on ne demande aucun
+            // repaint (eframe se met alors en attente, CPU quasi nul).
+            return;
+        }
         self.poll_messages(ctx);
         self.handle_shortcuts(ctx);
 
@@ -2150,6 +2323,8 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Retire l'icône de la zone de notification.
+        self.tray = None;
         // Ne jamais écraser le fichier si la restauration n'a pas encore eu lieu.
         if self.pending_restore.is_some() {
             return;
@@ -2164,48 +2339,10 @@ impl eframe::App for App {
 // ---------------------------------------------------------------- icône de fenêtre
 
 fn make_icon() -> egui::IconData {
-    let size = 32u32;
-    let mut rgba = vec![0u8; (size * size * 4) as usize];
-    let put = |rgba: &mut Vec<u8>, x: i32, y: i32, c: [u8; 3]| {
-        if x < 0 || y < 0 || x >= size as i32 || y >= size as i32 {
-            return;
-        }
-        let i = ((y as u32 * size + x as u32) * 4) as usize;
-        rgba[i] = c[0];
-        rgba[i + 1] = c[1];
-        rgba[i + 2] = c[2];
-        rgba[i + 3] = 255;
-    };
-    // Fond arrondi
-    for y in 0..size as i32 {
-        for x in 0..size as i32 {
-            let r = 7;
-            let cx = if x < r { r } else if x >= size as i32 - r { size as i32 - 1 - r } else { x };
-            let cy = if y < r { r } else if y >= size as i32 - r { size as i32 - 1 - r } else { y };
-            let dx = (x - cx).abs();
-            let dy = (y - cy).abs();
-            if dx * dx + dy * dy <= r * r {
-                put(&mut rgba, x, y, [0x10, 0x25, 0x2D]);
-            }
-        }
-    }
-    // Barres d'onde
-    let bars: [(i32, i32, i32, [u8; 3]); 4] = [
-        (8, 12, 21, [0x4F, 0xD1, 0xE8]),
-        (13, 7, 26, [0x4F, 0xD1, 0xE8]),
-        (18, 10, 23, [0x9B, 0x8C, 0xFF]),
-        (23, 13, 20, [0x9B, 0x8C, 0xFF]),
-    ];
-    for (x0, top, bottom, color) in bars {
-        for y in top..=bottom {
-            put(&mut rgba, x0, y, color);
-            put(&mut rgba, x0 + 1, y, color);
-        }
-    }
     egui::IconData {
-        rgba,
-        width: size,
-        height: size,
+        rgba: crate::icon::rgba(),
+        width: crate::icon::SIZE,
+        height: crate::icon::SIZE,
     }
 }
 
