@@ -3,7 +3,7 @@
 //! individuelle (incluant son arbre de processus).
 //! Le signal capté est ramené en 48 kHz stéréo puis poussé dans son `Hub`.
 
-use super::devices::{default_render_endpoint, default_render_id, endpoint_name, open_device};
+use super::devices::{default_render_endpoint, endpoint_name, open_device};
 use super::format::{decode_stereo_frame, parse_wave_format, stereo_48k, AudioFormat, SampleFormat};
 use super::output::LatencyMode;
 use super::ComGuard;
@@ -16,17 +16,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use windows::core::{w, HRESULT, Interface, Ref};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, STILL_ACTIVE};
+use windows::core::{implement, w, Interface, Ref, HRESULT, PCWSTR};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, PROPERTYKEY, STILL_ACTIVE};
 use windows::Win32::Media::Audio::{
-    ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation,
-    IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl,
-    IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
+    eConsole, eRender, ActivateAudioInterfaceAsync, EDataFlow, ERole,
+    IActivateAudioInterfaceAsyncOperation, IActivateAudioInterfaceCompletionHandler,
+    IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient, IAudioClient,
+    IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator,
     AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
     AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
     AUDCLNT_STREAMFLAGS_LOOPBACK, AUDIOCLIENT_ACTIVATION_PARAMS,
     AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
-    PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+    DEVICE_STATE, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
     PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
@@ -350,11 +351,59 @@ enum SessionEnd {
     ProcessExited,
 }
 
+#[implement(IMMNotificationClient)]
+struct DefaultDeviceWatch {
+    changed: Arc<AtomicBool>,
+}
+
+impl IMMNotificationClient_Impl for DefaultDeviceWatch_Impl {
+    fn OnDeviceStateChanged(&self, _id: &PCWSTR, _state: DEVICE_STATE) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn OnDeviceAdded(&self, _id: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn OnDeviceRemoved(&self, _id: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn OnDefaultDeviceChanged(
+        &self,
+        flow: EDataFlow,
+        role: ERole,
+        _id: &PCWSTR,
+    ) -> windows::core::Result<()> {
+        if flow == eRender && role == eConsole {
+            self.changed.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+    fn OnPropertyValueChanged(&self, _id: &PCWSTR, _key: &PROPERTYKEY) -> windows::core::Result<()> {
+        Ok(())
+    }
+}
+
+struct NotificationGuard<'a> {
+    enumerator: &'a IMMDeviceEnumerator,
+    client: IMMNotificationClient,
+    registered: bool,
+}
+
+impl Drop for NotificationGuard<'_> {
+    fn drop(&mut self) {
+        if self.registered {
+            unsafe {
+                let _ = self
+                    .enumerator
+                    .UnregisterEndpointNotificationCallback(&self.client);
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stream_session(
-    enumerator: &IMMDeviceEnumerator,
     mut session: Session,
-    probe_default: Option<&str>,
+    default_changed: Option<&AtomicBool>,
     watch_pid: Option<u32>,
     info: CaptureInfo,
     hub: &Arc<Hub>,
@@ -420,20 +469,19 @@ fn stream_session(
                 hub.write_frames(&resampled);
             }
 
-            if last_check.elapsed() >= Duration::from_millis(900) {
-                last_check = Instant::now();
-                if let Some(pid) = watch_pid {
+            if default_changed
+                .map(|f| f.load(Ordering::Acquire))
+                .unwrap_or(false)
+            {
+                end = SessionEnd::DefaultChanged;
+                break;
+            }
+            if let Some(pid) = watch_pid {
+                if last_check.elapsed() >= Duration::from_millis(900) {
+                    last_check = Instant::now();
                     if !is_process_alive(pid) {
                         end = SessionEnd::ProcessExited;
                         break;
-                    }
-                }
-                if let Some(followed) = probe_default {
-                    if let Some(current) = default_render_id(enumerator) {
-                        if current != followed {
-                            end = SessionEnd::DefaultChanged;
-                            break;
-                        }
                     }
                 }
             }
@@ -473,7 +521,7 @@ pub fn run_endpoint_capture(
     let device_name =
         endpoint_name(&enumerator, device_id).unwrap_or_else(|| "Périphérique audio".to_string());
     let info = session.info(is_loopback, false, device_name);
-    stream_session(&enumerator, session, None, None, info, hub, stop, info_slot).map(|_| ())
+    stream_session(session, None, None, info, hub, stop, info_slot).map(|_| ())
 }
 
 /// Capture une application spécifique (arbre de processus inclus) jusqu'à `stop`
@@ -490,21 +538,9 @@ pub fn run_app_capture(
     if !is_process_alive(pid) {
         return Ok(());
     }
-    let enumerator: IMMDeviceEnumerator =
-        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
-            .map_err(|e| format!("énumérateur WASAPI indisponible : {e}"))?;
     let session = open_process_loopback_session(pid, true)?;
     let info = session.info(true, false, label);
-    match stream_session(
-        &enumerator,
-        session,
-        None,
-        Some(pid),
-        info,
-        hub,
-        stop,
-        info_slot,
-    ) {
+    match stream_session(session, None, Some(pid), info, hub, stop, info_slot) {
         Ok(SessionEnd::Stopped) | Ok(SessionEnd::ProcessExited) | Ok(SessionEnd::DefaultChanged) => {
             Ok(())
         }
@@ -532,10 +568,23 @@ pub fn run_system_capture(
         unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
             .map_err(|e| format!("énumérateur WASAPI indisponible : {e}"))?;
 
+    let default_changed = Arc::new(AtomicBool::new(false));
+    let client: IMMNotificationClient = DefaultDeviceWatch {
+        changed: default_changed.clone(),
+    }
+    .into();
+    let registered = unsafe { enumerator.RegisterEndpointNotificationCallback(&client) }.is_ok();
+    let _watch_guard = NotificationGuard {
+        enumerator: &enumerator,
+        client,
+        registered,
+    };
+
     loop {
         if stop.load(Ordering::Acquire) {
             return Ok(());
         }
+        default_changed.store(false, Ordering::Release);
         let Some((device_id, default_name)) = default_render_endpoint(&enumerator) else {
             return Err(
                 "aucune sortie audio par défaut : activez un périphérique de lecture, puis réessayez."
@@ -546,9 +595,8 @@ pub fn run_system_capture(
         if let Ok(session) = open_process_loopback_session(std::process::id(), false) {
             let info = session.info(true, true, default_name.clone());
             match stream_session(
-                &enumerator,
                 session,
-                Some(&device_id),
+                Some(&default_changed),
                 None,
                 info,
                 hub,
@@ -570,9 +618,8 @@ pub fn run_system_capture(
         let session = open_endpoint_session(&enumerator, &device_id, true, latency)?;
         let info = session.info(true, true, default_name);
         match stream_session(
-            &enumerator,
             session,
-            Some(&device_id),
+            Some(&default_changed),
             None,
             info,
             hub,

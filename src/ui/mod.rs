@@ -282,7 +282,12 @@ impl App {
             }
             Err(e) => {
                 if let Some(ctl) = self.core.engine.take_stopped_output(&id) {
-                    self.core.push_failed(id.clone(), ctl, e.clone());
+                    self.core.push_failed(
+                        id.clone(),
+                        ctl,
+                        e.clone(),
+                        std::time::Instant::now() + runtime::failed_retry_delay(0),
+                    );
                     self.core.view = ActiveView::Failed(id.clone());
                 }
                 let name = self.core.device_name(&id);
@@ -319,11 +324,7 @@ impl App {
     }
 
     fn remove_failed(&mut self, id: &str) {
-        self.core.engine.discard_failed_output(id);
-        self.core.failed.retain(|f| f.id != id);
-        if matches!(&self.core.view, ActiveView::Failed(cur) if cur == id) {
-            self.core.view = ActiveView::Sources;
-        }
+        self.core.remove_failed(id);
     }
 
     fn start_update_check(&mut self) {
@@ -1840,13 +1841,18 @@ impl eframe::App for App {
             self.core.autosave_settings();
             if self.core.pending_restore.is_some() {
                 ctx.request_repaint_after(Duration::from_millis(200));
-            } else if self.core.engine.has_individual_app_routes() {
-                if !self.core.apps_refreshing
-                    && self.core.apps_last_poll.elapsed() >= Duration::from_millis(2500)
-                {
-                    self.core.request_apps();
+            } else {
+                if let Some(wait) = self.core.next_failed_retry_wait() {
+                    ctx.request_repaint_after(wait);
                 }
-                ctx.request_repaint_after(Duration::from_millis(2500));
+                if self.core.engine.has_individual_app_routes() {
+                    if !self.core.apps_refreshing
+                        && self.core.apps_last_poll.elapsed() >= Duration::from_millis(2500)
+                    {
+                        self.core.request_apps();
+                    }
+                    ctx.request_repaint_after(Duration::from_millis(2500));
+                }
             }
             return;
         }

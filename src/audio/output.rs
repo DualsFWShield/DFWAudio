@@ -115,7 +115,7 @@ impl LatencyMode {
 
     pub fn description(self) -> &'static str {
         match self {
-            LatencyMode::Low => "Période WASAPI minimale, tampon interne 24 ms. Idéal si le PC suit.",
+            LatencyMode::Low => "Période WASAPI minimale, tampon interne 30 ms. Idéal si le PC suit.",
             LatencyMode::Balanced => "Période par défaut, tampon interne 48 ms. Bon compromis.",
             LatencyMode::Safe => "Période par défaut, tampon interne 96 ms. Résiste aux charges CPU.",
         }
@@ -124,7 +124,7 @@ impl LatencyMode {
     /// Marge du tampon circulaire pour les entrées live.
     pub fn target_frames(self) -> usize {
         let ms = match self {
-            LatencyMode::Low => 24,
+            LatencyMode::Low => 30,
             LatencyMode::Balanced => 48,
             LatencyMode::Safe => 96,
         };
@@ -939,7 +939,11 @@ fn mix_taps(
         states.retain(|id, _| list.iter().any(|t| &t.tap_id == id));
     }
     for tap in list.iter() {
-        let state = states.entry(tap.tap_id.clone()).or_default();
+        let state = if let Some(s) = states.get_mut(&tap.tap_id) {
+            s
+        } else {
+            states.entry(tap.tap_id.clone()).or_default()
+        };
         if tap.mute.load(Ordering::Relaxed) {
             // Avance quand même le curseur pour éviter une désynchronisation au démute.
             let _ = tap.hub.read_live_frames(state, target_lag, tmp_buf);
@@ -1004,15 +1008,12 @@ fn fill_available(
     scratch_tmp: &mut [[f32; 2]],
     scratch_out: &mut [[f32; 2]],
 ) -> Result<usize, String> {
+    let padding = unsafe { client.GetCurrentPadding() }
+        .map_err(|e| format!("lecture du padding WASAPI impossible : {e}"))?;
+    let mut remaining = buffer_frames.saturating_sub(padding) as usize;
     let mut written_total = 0usize;
-    loop {
-        let padding = unsafe { client.GetCurrentPadding() }
-            .map_err(|e| format!("lecture du padding WASAPI impossible : {e}"))?;
-        let available = buffer_frames.saturating_sub(padding);
-        if available == 0 {
-            break;
-        }
-        let n = available.min(MAX_CALLBACK_FRAMES as u32) as usize;
+    while remaining > 0 {
+        let n = remaining.min(MAX_CALLBACK_FRAMES);
         written_total += write_block(
             render,
             ctl,
@@ -1026,6 +1027,7 @@ fn fill_available(
             scratch_out,
             n,
         )?;
+        remaining -= n;
     }
     Ok(written_total)
 }
@@ -1074,6 +1076,20 @@ pub fn run_output(
     latency: LatencyMode,
     stop: &Arc<AtomicBool>,
     master_gain: &Arc<AtomicU32>,
+) -> Result<(), String> {
+    run_output_inner(device_id, ctl, taps, mode, latency, stop, master_gain, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_output_inner(
+    device_id: &str,
+    ctl: &Arc<OutputControl>,
+    taps: &TapList,
+    mode: StreamMode,
+    latency: LatencyMode,
+    stop: &Arc<AtomicBool>,
+    master_gain: &Arc<AtomicU32>,
+    wake: Option<&Arc<dyn Fn() + Send + Sync>>,
 ) -> Result<(), String> {
     let _com = ComGuard::new();
     let _mmcss = boost_audio_thread();
@@ -1139,6 +1155,9 @@ pub fn run_output(
             )?;
         }
         unsafe { client.Start() }.map_err(|e| format!("démarrage du flux impossible : {e}"))?;
+        if let Some(cb) = wake {
+            cb();
+        }
 
         while !stop.load(Ordering::Acquire) {
             let wait = unsafe { WaitForSingleObject(event.0, 25) };
@@ -1186,6 +1205,21 @@ pub fn run_output(
     result
 }
 
+fn sleep_interruptible(stop: &AtomicBool, total: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + total;
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return true;
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let step = (deadline - now).min(std::time::Duration::from_millis(20));
+        std::thread::sleep(step);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn output_thread_main(
     device_id: String,
@@ -1198,16 +1232,62 @@ pub fn output_thread_main(
     master_gain: Arc<AtomicU32>,
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
 ) {
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_output(&device_id, &ctl, &taps, mode, latency, &stop, &master_gain)
-    }));
-    ctl.set_peak(0.0);
-    let err = match result {
-        Ok(Ok(())) => None,
-        Ok(Err(e)) => Some(e),
-        Err(_) => Some("le thread audio a planté (panique interne)".to_string()),
+    const QUICK_RETRY_DELAYS_MS: [u64; 2] = [200, 400];
+    let mut quick_retries = 0u32;
+
+    let final_err = loop {
+        ctl.clear_info();
+        let attempt_started = std::time::Instant::now();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_output_inner(
+                &device_id,
+                &ctl,
+                &taps,
+                mode,
+                latency,
+                &stop,
+                &master_gain,
+                wake.as_ref(),
+            )
+        }));
+        let had_started = ctl.info().is_some();
+        ctl.set_peak(0.0);
+
+        let err = match result {
+            Ok(Ok(())) => None,
+            Ok(Err(e)) => Some(e),
+            Err(_) => Some("le thread audio a planté (panique interne)".to_string()),
+        };
+
+        let Some(e) = err else {
+            break None;
+        };
+        if stop.load(Ordering::Acquire) {
+            break None;
+        }
+
+        // Si le flux avait tourné de façon stable (>5 s), repart de zéro sur le quota rapide.
+        if had_started && attempt_started.elapsed() >= std::time::Duration::from_secs(5) {
+            quick_retries = 0;
+        }
+
+        if had_started && (quick_retries as usize) < QUICK_RETRY_DELAYS_MS.len() {
+            let delay_ms = QUICK_RETRY_DELAYS_MS[quick_retries as usize];
+            quick_retries += 1;
+            crate::logger::warn(format!(
+                "Sortie interrompue ({e}) : reconnexion automatique immédiate dans {delay_ms} ms…"
+            ));
+            if sleep_interruptible(&stop, std::time::Duration::from_millis(delay_ms)) {
+                break None;
+            }
+            continue;
+        }
+
+        break Some(e);
     };
-    if let Some(e) = err {
+
+    ctl.clear_info();
+    if let Some(e) = final_err {
         if !stop.load(Ordering::Acquire) {
             let _ = events.send(EngineEvent::OutputStopped {
                 id: device_id,

@@ -23,7 +23,7 @@ use crate::settings::{
 use crate::tray::{Tray, TrayAction, TrayState};
 use crossbeam_channel::{bounded, unbounded, Receiver, RecvTimeoutError, Sender};
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -71,10 +71,21 @@ pub(super) struct DevicesResult {
     pub(super) capture: Result<Vec<DeviceInfo>, String>,
 }
 
+pub(super) fn failed_retry_delay(attempts: u32) -> Duration {
+    match attempts {
+        0 => Duration::from_secs(1),
+        1 => Duration::from_secs(2),
+        2 => Duration::from_secs(3),
+        3..=6 => Duration::from_secs(5),
+        _ => Duration::from_secs(10),
+    }
+}
+
 pub(super) struct FailedOutput {
     pub(super) id: String,
     pub(super) control: Arc<OutputControl>,
     pub(super) error: String,
+    pub(super) next_retry: Instant,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -124,6 +135,8 @@ pub(super) struct AppCore {
     pub(super) order: Vec<String>,
     pub(super) view: ActiveView,
     pub(super) failed: Vec<FailedOutput>,
+    auto_retrying: HashSet<String>,
+    retry_attempts: HashMap<String, u32>,
     pub(super) profiles: Vec<Profile>,
     pub(super) active_profile: Option<String>,
     pub(super) toast: Option<Toast>,
@@ -223,6 +236,8 @@ impl AppCore {
             order: Vec::new(),
             view,
             failed: Vec::new(),
+            auto_retrying: HashSet::new(),
+            retry_attempts: HashMap::new(),
             profiles,
             active_profile,
             toast: None,
@@ -534,22 +549,14 @@ impl AppCore {
         }
         if !hotplug_events.is_empty() {
             self.request_devices(true, headless);
+            let now = Instant::now();
             for ev in hotplug_events {
                 match ev {
                     HotplugEvent::DeviceStateChanged { id, active: true }
                     | HotplugEvent::DeviceAdded(id) => {
-                        if self.failed.iter().any(|f| f.id == id) {
-                            let name = self.output_display_name(&id);
-                            self.retry_failed(&id, headless);
-                            if (headless || notify_hidden) && self.order.contains(&id) {
-                                if let Some(tray) = &self.tray {
-                                    tray.notify(
-                                        "DFW Audio Router",
-                                        &format!("Sortie reconnectée : {name}"),
-                                        false,
-                                    );
-                                }
-                            }
+                        if let Some(f) = self.failed.iter_mut().find(|f| f.id == id) {
+                            self.retry_attempts.remove(&id);
+                            f.next_retry = now + Duration::from_millis(250);
                         }
                     }
                     HotplugEvent::DefaultChanged => {
@@ -601,6 +608,15 @@ impl AppCore {
             if self.pending_restore.is_some() && !self.render.is_empty() {
                 self.restore_settings(headless);
             }
+            let now = Instant::now();
+            for f in &mut self.failed {
+                if self.render.iter().any(|d| d.id == f.id)
+                    && self.retry_attempts.get(&f.id).copied().unwrap_or(0) == 0
+                    && f.next_retry > now + Duration::from_secs(1)
+                {
+                    f.next_retry = now + Duration::from_millis(300);
+                }
+            }
             if self.devices_refresh_queued {
                 self.request_devices(false, headless);
             }
@@ -625,16 +641,34 @@ impl AppCore {
             match ev {
                 EngineEvent::OutputStopped { id, error: Some(e) } => {
                     if let Some(ctl) = self.engine.take_stopped_output(&id) {
-                        let name = self.output_display_name(&id);
+                        let was_auto = self.auto_retrying.remove(&id);
                         self.order.retain(|x| x != &id);
-                        self.push_failed(id.clone(), ctl, e.clone());
-                        if matches!(&self.view, ActiveView::Output(cur) if cur == &id) {
-                            self.view = ActiveView::Failed(id.clone());
-                        }
-                        self.set_error(format!("{name} : {e}"));
-                        if headless || notify_hidden {
-                            if let Some(tray) = &self.tray {
-                                tray.notify("Sortie interrompue", &format!("{name} : {e}"), true);
+                        if was_auto {
+                            let attempts = {
+                                let entry = self.retry_attempts.entry(id.clone()).or_insert(0);
+                                let cur = *entry;
+                                *entry = entry.saturating_add(1);
+                                cur
+                            };
+                            let next_retry = Instant::now() + failed_retry_delay(attempts);
+                            self.push_failed(id, ctl, e, next_retry);
+                        } else {
+                            let name = self.output_display_name(&id);
+                            self.retry_attempts.insert(id.clone(), 0);
+                            let next_retry = Instant::now() + failed_retry_delay(0);
+                            self.push_failed(id.clone(), ctl, e.clone(), next_retry);
+                            if matches!(&self.view, ActiveView::Output(cur) if cur == &id) {
+                                self.view = ActiveView::Failed(id.clone());
+                            }
+                            self.set_error(format!("{name} : {e}"));
+                            if headless || notify_hidden {
+                                if let Some(tray) = &self.tray {
+                                    tray.notify(
+                                        "Sortie interrompue",
+                                        &format!("{name} : {e}"),
+                                        true,
+                                    );
+                                }
                             }
                         }
                     }
@@ -651,6 +685,39 @@ impl AppCore {
             }
         }
 
+        // Confirme les reconnexions automatiques dès que WASAPI a réellement ouvert le flux.
+        let confirmed: Vec<String> = self
+            .auto_retrying
+            .iter()
+            .filter(|id| {
+                self.engine
+                    .output_control(id)
+                    .and_then(|c| c.info())
+                    .is_some()
+            })
+            .cloned()
+            .collect();
+        for id in confirmed {
+            self.auto_retrying.remove(&id);
+            self.retry_attempts.remove(&id);
+            if matches!(&self.view, ActiveView::Failed(cur) if cur == &id) {
+                self.view = ActiveView::Output(id.clone());
+            }
+            self.maybe_auto_isolate(headless);
+            let name = self.output_display_name(&id);
+            self.set_info(format!("{name} : sortie réactivée automatiquement."));
+            if headless || notify_hidden {
+                if let Some(tray) = &self.tray {
+                    tray.notify(
+                        "DFW Audio Router",
+                        &format!("Sortie reconnectée : {name}"),
+                        false,
+                    );
+                }
+            }
+        }
+
+        self.poll_failed_retries();
         self.sync_tray_state();
     }
 
@@ -674,7 +741,7 @@ impl AppCore {
                 }
                 Err(e) => {
                     if let Some(c) = self.engine.take_stopped_output(&id) {
-                        self.push_failed(id, c, e);
+                        self.push_failed(id, c, e, Instant::now() + failed_retry_delay(0));
                     }
                     unavailable += 1;
                 }
@@ -837,6 +904,8 @@ impl AppCore {
         }
         self.order.clear();
         self.failed.clear();
+        self.auto_retrying.clear();
+        self.retry_attempts.clear();
 
         for entry in &prof.outputs {
             let ctl = Arc::new(OutputControl::new());
@@ -845,7 +914,12 @@ impl AppCore {
                 Ok(()) => self.order.push(entry.device_id.clone()),
                 Err(e) => {
                     if let Some(c) = self.engine.take_stopped_output(&entry.device_id) {
-                        self.push_failed(entry.device_id.clone(), c, e);
+                        self.push_failed(
+                            entry.device_id.clone(),
+                            c,
+                            e,
+                            Instant::now() + failed_retry_delay(0),
+                        );
                     }
                 }
             }
@@ -869,20 +943,103 @@ impl AppCore {
 
     // ------------------------------------------------------------ actions sorties / routes
 
-    pub(super) fn push_failed(&mut self, id: String, control: Arc<OutputControl>, error: String) {
+    pub(super) fn push_failed(
+        &mut self,
+        id: String,
+        control: Arc<OutputControl>,
+        error: String,
+        next_retry: Instant,
+    ) {
         match self.failed.iter_mut().find(|f| f.id == id) {
             Some(f) => {
                 f.control = control;
                 f.error = error;
+                f.next_retry = next_retry;
             }
-            None => self.failed.push(FailedOutput { id, control, error }),
+            None => self.failed.push(FailedOutput {
+                id,
+                control,
+                error,
+                next_retry,
+            }),
         }
+    }
+
+    pub(super) fn remove_failed(&mut self, id: &str) {
+        self.engine.discard_failed_output(id);
+        self.failed.retain(|f| f.id != id);
+        self.auto_retrying.remove(id);
+        self.retry_attempts.remove(id);
+        if matches!(&self.view, ActiveView::Failed(cur) if cur == id) {
+            self.view = ActiveView::Sources;
+        }
+    }
+
+    fn start_auto_retry(&mut self, id: &str) {
+        let Some(idx) = self.failed.iter().position(|f| f.id == id) else {
+            return;
+        };
+        let ctl = self.failed[idx].control.clone();
+        match self.engine.start_output_with(id.to_string(), ctl) {
+            Ok(()) => {
+                self.failed.retain(|f| f.id != id);
+                if !self.order.contains(&id.to_string()) {
+                    self.order.push(id.to_string());
+                }
+                self.auto_retrying.insert(id.to_string());
+            }
+            Err(e) => {
+                let attempts = {
+                    let entry = self.retry_attempts.entry(id.to_string()).or_insert(0);
+                    let cur = *entry;
+                    *entry = entry.saturating_add(1);
+                    cur
+                };
+                if let Some(f) = self.failed.iter_mut().find(|f| f.id == id) {
+                    f.error = e;
+                    f.next_retry = Instant::now() + failed_retry_delay(attempts);
+                }
+            }
+        }
+    }
+
+    fn poll_failed_retries(&mut self) {
+        let now = Instant::now();
+        let due: Vec<String> = self
+            .failed
+            .iter()
+            .filter(|f| now >= f.next_retry && self.render.iter().any(|d| d.id == f.id))
+            .map(|f| f.id.clone())
+            .collect();
+        for id in due {
+            self.start_auto_retry(&id);
+        }
+    }
+
+    pub(super) fn next_failed_retry_wait(&self) -> Option<Duration> {
+        let now = Instant::now();
+        let mut best: Option<Duration> = None;
+        for f in &self.failed {
+            if self.render.iter().any(|d| d.id == f.id) {
+                let rem = f.next_retry.saturating_duration_since(now);
+                best = Some(match best {
+                    Some(cur) => cur.min(rem),
+                    None => rem,
+                });
+            }
+        }
+        if best.is_none() && !self.auto_retrying.is_empty() {
+            best = Some(Duration::from_millis(200));
+        }
+        best
     }
 
     pub(super) fn retry_failed(&mut self, id: &str, headless: bool) {
         let Some(idx) = self.failed.iter().position(|f| f.id == id) else {
             return;
         };
+        self.retry_attempts.remove(id);
+        self.auto_retrying.remove(id);
         let ctl = self.failed[idx].control.clone();
         match self.engine.start_output_with(id.to_string(), ctl) {
             Ok(()) => {
@@ -899,6 +1056,7 @@ impl AppCore {
             Err(e) => {
                 if let Some(f) = self.failed.iter_mut().find(|f| f.id == id) {
                     f.error = e.clone();
+                    f.next_retry = Instant::now() + failed_retry_delay(0);
                 }
                 self.set_error(format!("{} : {}", self.output_display_name(id), e));
             }
@@ -1033,6 +1191,10 @@ pub(super) fn run_headless(saved: Option<Settings>) -> HeadlessExit {
             }
         }
 
+        if let Some(wait) = core.next_failed_retry_wait() {
+            timeout = timeout.min(wait);
+        }
+
         core.autosave_settings();
         if let Some(since) = core.save_dirty_since {
             let rem = AUTOSAVE_DELAY.saturating_sub(since.elapsed());
@@ -1076,5 +1238,18 @@ mod tests {
         cb();
         assert_eq!(first.load(Ordering::Relaxed), 1);
         assert_eq!(second.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn failed_retry_backoff_is_bounded_and_monotonic() {
+        let d0 = failed_retry_delay(0);
+        let d1 = failed_retry_delay(1);
+        let d2 = failed_retry_delay(2);
+        let d3 = failed_retry_delay(3);
+        let d8 = failed_retry_delay(8);
+        let d99 = failed_retry_delay(99);
+        assert!(d0 <= d1 && d1 <= d2 && d2 <= d3 && d3 <= d8 && d8 == d99);
+        assert_eq!(d0, Duration::from_secs(1));
+        assert_eq!(d99, Duration::from_secs(10));
     }
 }

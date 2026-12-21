@@ -285,6 +285,8 @@ struct Session {
     mode: EndpointMode,
     original_volume: f32,
     original_mute: bool,
+    last_pushed_vol: f32,
+    last_pushed_mute: bool,
     modified_endpoint: bool,
     restore_mute_on_release: bool,
     is_virtual: bool,
@@ -487,8 +489,15 @@ fn worker(shared: Arc<Shared>, rx: Receiver<Command>, callback_tx: Sender<Comman
                         session = enumerator
                             .as_ref()
                             .and_then(|en| acquire(en, &id, &name, &shared, &callback_tx));
-                    } else {
-                        push = true;
+                    } else if let Some(s) = session.as_ref() {
+                        let want = endpoint_mode(
+                            shared.isolated_sink.load(Ordering::Acquire),
+                            s.is_virtual,
+                            shared.sink_force_muted.load(Ordering::Acquire),
+                        );
+                        if want != s.mode {
+                            push = true;
+                        }
                     }
                     *shared.device_id.lock() = id;
                     *shared.device_name.lock() = name;
@@ -567,6 +576,7 @@ fn push_to_endpoint(s: &mut Session, shared: &Shared) {
         } else {
             s.modified_endpoint = true;
             s.tracker.baseline_volume = write_and_readback_scalar(&s.endpoint, master_vol);
+            s.last_pushed_vol = master_vol;
             let target_mute = if want_mode == EndpointMode::MirrorVolumeForceMute {
                 true
             } else {
@@ -576,10 +586,12 @@ fn push_to_endpoint(s: &mut Session, shared: &Shared) {
                 let _ = s.endpoint.SetMute(target_mute, &OUR_EVENT_CONTEXT);
             }
             s.tracker.baseline_mute = target_mute;
+            s.last_pushed_mute = target_mute;
         }
         s.mode = want_mode;
     } else if s.mode != EndpointMode::RelativeRestore {
-        if (s.tracker.baseline_volume - master_vol).abs() > 0.001 {
+        if (master_vol - s.last_pushed_vol).abs() > 0.0005 {
+            s.last_pushed_vol = master_vol;
             s.tracker.baseline_volume = write_and_readback_scalar(&s.endpoint, master_vol);
         }
         let target_mute = if s.mode == EndpointMode::MirrorVolumeForceMute {
@@ -587,11 +599,12 @@ fn push_to_endpoint(s: &mut Session, shared: &Shared) {
         } else {
             master_mute
         };
-        if s.tracker.baseline_mute != target_mute {
+        if target_mute != s.last_pushed_mute {
             unsafe {
                 let _ = s.endpoint.SetMute(target_mute, &OUR_EVENT_CONTEXT);
             }
             s.tracker.baseline_mute = target_mute;
+            s.last_pushed_mute = target_mute;
         }
     }
 }
@@ -612,10 +625,15 @@ fn sync_external(s: &mut Session, shared: &Shared) {
     if let Some(abs_vol) = actions.volume_absolute {
         let next = ((abs_vol.clamp(0.0, 1.0) * 1000.0).round()) / 1000.0;
         shared.volume.store(next.to_bits(), Ordering::Relaxed);
+        s.last_pushed_vol = next;
         if let Some(m) = actions.mute_absolute {
             shared.mute.store(m, Ordering::Relaxed);
+            s.last_pushed_mute = m;
         } else if actions.unmute_master {
             shared.mute.store(false, Ordering::Relaxed);
+            if s.mode == EndpointMode::MirrorVolumeAndMute {
+                s.last_pushed_mute = false;
+            }
         }
         changed = true;
     } else if let Some(delta) = actions.volume_delta {
@@ -628,6 +646,7 @@ fn sync_external(s: &mut Session, shared: &Shared) {
         changed = true;
     } else if let Some(m) = actions.mute_absolute {
         shared.mute.store(m, Ordering::Relaxed);
+        s.last_pushed_mute = m;
         changed = true;
     } else if actions.toggle_mute {
         let next = !shared.mute.load(Ordering::Relaxed);
@@ -682,22 +701,36 @@ fn acquire(
     let master_vol = f32::from_bits(shared.volume.load(Ordering::Relaxed)).clamp(0.0, 1.0);
     let master_mute = shared.mute.load(Ordering::Relaxed);
 
-    let (baseline_volume, baseline_mute, modified_endpoint, restore_mute_on_release) = match mode {
+    let (
+        baseline_volume,
+        baseline_mute,
+        last_pushed_vol,
+        last_pushed_mute,
+        modified_endpoint,
+        restore_mute_on_release,
+    ) = match mode {
         EndpointMode::MirrorVolumeForceMute => {
             let actual = write_and_readback_scalar(&endpoint, master_vol);
             unsafe {
                 let _ = endpoint.SetMute(true, &OUR_EVENT_CONTEXT);
             }
-            (actual, true, true, false)
+            (actual, true, master_vol, true, true, false)
         }
         EndpointMode::MirrorVolumeAndMute => {
             let actual = write_and_readback_scalar(&endpoint, master_vol);
             unsafe {
                 let _ = endpoint.SetMute(master_mute, &OUR_EVENT_CONTEXT);
             }
-            (actual, master_mute, true, true)
+            (actual, master_mute, master_vol, master_mute, true, true)
         }
-        EndpointMode::RelativeRestore => (original_volume, original_mute, false, false),
+        EndpointMode::RelativeRestore => (
+            original_volume,
+            original_mute,
+            original_volume,
+            original_mute,
+            false,
+            false,
+        ),
     };
 
     let notify: IAudioEndpointVolumeCallback = VolumeCallback {
@@ -712,6 +745,8 @@ fn acquire(
         mode,
         original_volume,
         original_mute,
+        last_pushed_vol,
+        last_pushed_mute,
         modified_endpoint,
         restore_mute_on_release,
         is_virtual,
