@@ -365,44 +365,179 @@ pub fn response_curve(p: &ChainParams, sample_rate: f32, points: usize) -> Vec<(
 
 #[derive(Clone, Copy, Debug)]
 struct Biquad {
-    c: Coeffs,
-    z1: [f32; 2],
-    z2: [f32; 2],
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    z1: [f64; 2],
+    z2: [f64; 2],
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CoeffsF64 {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+}
+
+impl CoeffsF64 {
+    const IDENTITY: Self = Self {
+        b0: 1.0,
+        b1: 0.0,
+        b2: 0.0,
+        a1: 0.0,
+        a2: 0.0,
+    };
+
+    fn normalized(b0: f64, b1: f64, b2: f64, a0: f64, a1: f64, a2: f64) -> Self {
+        let inv = 1.0 / a0;
+        Self {
+            b0: b0 * inv,
+            b1: b1 * inv,
+            b2: b2 * inv,
+            a1: a1 * inv,
+            a2: a2 * inv,
+        }
+    }
+}
+
+fn highpass_f64(freq: f64, sample_rate: f64, q: f64) -> CoeffsF64 {
+    let f = freq.clamp(5.0, sample_rate * 0.45);
+    let w0 = 2.0 * std::f64::consts::PI * f / sample_rate;
+    let (sin, cos) = w0.sin_cos();
+    let alpha = sin / (2.0 * q.max(0.05));
+    CoeffsF64::normalized(
+        (1.0 + cos) * 0.5,
+        -(1.0 + cos),
+        (1.0 + cos) * 0.5,
+        1.0 + alpha,
+        -2.0 * cos,
+        1.0 - alpha,
+    )
+}
+
+fn lowpass_f64(freq: f64, sample_rate: f64, q: f64) -> CoeffsF64 {
+    let f = freq.clamp(5.0, sample_rate * 0.45);
+    let w0 = 2.0 * std::f64::consts::PI * f / sample_rate;
+    let (sin, cos) = w0.sin_cos();
+    let alpha = sin / (2.0 * q.max(0.05));
+    CoeffsF64::normalized(
+        (1.0 - cos) * 0.5,
+        1.0 - cos,
+        (1.0 - cos) * 0.5,
+        1.0 + alpha,
+        -2.0 * cos,
+        1.0 - alpha,
+    )
+}
+
+fn low_shelf_f64(freq: f64, gain_db: f64, sample_rate: f64) -> CoeffsF64 {
+    let f = freq.clamp(5.0, sample_rate * 0.45);
+    let a = 10f64.powf(gain_db / 40.0);
+    let w0 = 2.0 * std::f64::consts::PI * f / sample_rate;
+    let (sin, cos) = w0.sin_cos();
+    let alpha = sin * 0.5 * std::f64::consts::SQRT_2;
+    let beta = 2.0 * a.sqrt() * alpha;
+    CoeffsF64::normalized(
+        a * ((a + 1.0) - (a - 1.0) * cos + beta),
+        2.0 * a * ((a - 1.0) - (a + 1.0) * cos),
+        a * ((a + 1.0) - (a - 1.0) * cos - beta),
+        (a + 1.0) + (a - 1.0) * cos + beta,
+        -2.0 * ((a - 1.0) + (a + 1.0) * cos),
+        (a + 1.0) + (a - 1.0) * cos - beta,
+    )
+}
+
+fn high_shelf_f64(freq: f64, gain_db: f64, sample_rate: f64) -> CoeffsF64 {
+    let f = freq.clamp(5.0, sample_rate * 0.45);
+    let a = 10f64.powf(gain_db / 40.0);
+    let w0 = 2.0 * std::f64::consts::PI * f / sample_rate;
+    let (sin, cos) = w0.sin_cos();
+    let alpha = sin * 0.5 * std::f64::consts::SQRT_2;
+    let beta = 2.0 * a.sqrt() * alpha;
+    CoeffsF64::normalized(
+        a * ((a + 1.0) + (a - 1.0) * cos + beta),
+        -2.0 * a * ((a - 1.0) + (a + 1.0) * cos),
+        a * ((a + 1.0) + (a - 1.0) * cos - beta),
+        (a + 1.0) - (a - 1.0) * cos + beta,
+        2.0 * ((a - 1.0) - (a + 1.0) * cos),
+        (a + 1.0) - (a - 1.0) * cos - beta,
+    )
+}
+
+fn peaking_f64(freq: f64, gain_db: f64, q: f64, sample_rate: f64) -> CoeffsF64 {
+    let f = freq.clamp(5.0, sample_rate * 0.45);
+    let a = 10f64.powf(gain_db / 40.0);
+    let w0 = 2.0 * std::f64::consts::PI * f / sample_rate;
+    let (sin, cos) = w0.sin_cos();
+    let alpha = sin / (2.0 * q.max(0.05));
+    CoeffsF64::normalized(
+        1.0 + alpha * a,
+        -2.0 * cos,
+        1.0 - alpha * a,
+        1.0 + alpha / a,
+        -2.0 * cos,
+        1.0 - alpha / a,
+    )
+}
+
+fn band_coeffs_f64(idx: usize, band: EqBand, sample_rate: f64) -> CoeffsF64 {
+    let b = band.clamp();
+    if b.gain_db.abs() < 1e-4 {
+        return CoeffsF64::IDENTITY;
+    }
+    match idx {
+        0 => low_shelf_f64(b.freq_hz as f64, b.gain_db as f64, sample_rate),
+        4 => high_shelf_f64(b.freq_hz as f64, b.gain_db as f64, sample_rate),
+        _ => peaking_f64(b.freq_hz as f64, b.gain_db as f64, b.q as f64, sample_rate),
+    }
 }
 
 impl Biquad {
-    fn new(c: Coeffs) -> Self {
+    fn new(c: CoeffsF64) -> Self {
         Self {
-            c,
+            b0: c.b0,
+            b1: c.b1,
+            b2: c.b2,
+            a1: c.a1,
+            a2: c.a2,
             z1: [0.0; 2],
             z2: [0.0; 2],
         }
     }
 
     #[inline]
-    fn set(&mut self, c: Coeffs) {
-        self.c = c;
+    fn set(&mut self, c: CoeffsF64) {
+        self.b0 = c.b0;
+        self.b1 = c.b1;
+        self.b2 = c.b2;
+        self.a1 = c.a1;
+        self.a2 = c.a2;
     }
 
     #[inline]
     fn process(&mut self, x: [f32; 2]) -> [f32; 2] {
-        let c = self.c;
         let mut y = [0.0f32; 2];
         for ch in 0..2 {
-            let v = x[ch];
-            let out = c.b0 * v + self.z1[ch];
-            let z1 = c.b1 * v - c.a1 * out + self.z2[ch];
-            let z2 = c.b2 * v - c.a2 * out;
-            self.z1[ch] = if z1.abs() < 1e-20 { 0.0 } else { z1 };
-            self.z2[ch] = if z2.abs() < 1e-20 { 0.0 } else { z2 };
-            y[ch] = out;
+            let v = x[ch] as f64;
+            let out = self.b0 * v + self.z1[ch];
+            let z1 = self.b1 * v - self.a1 * out + self.z2[ch];
+            let z2 = self.b2 * v - self.a2 * out;
+            self.z1[ch] = if z1.abs() < 1e-30 { 0.0 } else { z1 };
+            self.z2[ch] = if z2.abs() < 1e-30 { 0.0 } else { z2 };
+            y[ch] = out as f32;
         }
         y
     }
 }
 
-/// Chaîne de traitement stéréo à état, utilisée dans le thread audio d'une sortie.
+/// Chaîne de traitement stéréo double précision (`f64`), utilisée dans le thread
+/// audio de chaque sortie à sa fréquence matérielle native.
 pub struct StereoChain {
+    sample_rate: f64,
     last: Option<ChainParams>,
     hpf1: Biquad,
     hpf2: Biquad,
@@ -419,13 +554,26 @@ impl Default for StereoChain {
 
 impl StereoChain {
     pub fn new() -> Self {
+        Self::new_with_sample_rate(INTERNAL_SR)
+    }
+
+    pub fn new_with_sample_rate(sample_rate: u32) -> Self {
         Self {
+            sample_rate: sample_rate.max(1) as f64,
             last: None,
-            hpf1: Biquad::new(Coeffs::IDENTITY),
-            hpf2: Biquad::new(Coeffs::IDENTITY),
-            eq: [Biquad::new(Coeffs::IDENTITY); EQ_BANDS],
-            lpf1: Biquad::new(Coeffs::IDENTITY),
-            lpf2: Biquad::new(Coeffs::IDENTITY),
+            hpf1: Biquad::new(CoeffsF64::IDENTITY),
+            hpf2: Biquad::new(CoeffsF64::IDENTITY),
+            eq: [Biquad::new(CoeffsF64::IDENTITY); EQ_BANDS],
+            lpf1: Biquad::new(CoeffsF64::IDENTITY),
+            lpf2: Biquad::new(CoeffsF64::IDENTITY),
+        }
+    }
+
+    pub fn set_sample_rate(&mut self, sample_rate: u32) {
+        let sr = sample_rate.max(1) as f64;
+        if (sr - self.sample_rate).abs() > 0.5 {
+            self.sample_rate = sr;
+            self.last = None;
         }
     }
 
@@ -444,39 +592,40 @@ impl StereoChain {
         if self.last == Some(p) {
             return false;
         }
-        let sr = INTERNAL_SR as f32;
+        let sr = self.sample_rate;
+        let q = std::f64::consts::FRAC_1_SQRT_2;
         if p.hpf_on {
-            let hp = highpass(p.hpf_hz, sr, FILTER_Q);
+            let hp = highpass_f64(p.hpf_hz as f64, sr, q);
             self.hpf1.set(hp);
             self.hpf2.set(if p.hpf_slope == FilterSlope::Db24 {
                 hp
             } else {
-                Coeffs::IDENTITY
+                CoeffsF64::IDENTITY
             });
         } else {
-            self.hpf1.set(Coeffs::IDENTITY);
-            self.hpf2.set(Coeffs::IDENTITY);
+            self.hpf1.set(CoeffsF64::IDENTITY);
+            self.hpf2.set(CoeffsF64::IDENTITY);
         }
         if p.eq_on {
             for i in 0..EQ_BANDS {
-                self.eq[i].set(band_coeffs(i, p.bands[i], sr));
+                self.eq[i].set(band_coeffs_f64(i, p.bands[i], sr));
             }
         } else {
             for i in 0..EQ_BANDS {
-                self.eq[i].set(Coeffs::IDENTITY);
+                self.eq[i].set(CoeffsF64::IDENTITY);
             }
         }
         if p.lpf_on {
-            let lp = lowpass(p.lpf_hz, sr, FILTER_Q);
+            let lp = lowpass_f64(p.lpf_hz as f64, sr, q);
             self.lpf1.set(lp);
             self.lpf2.set(if p.lpf_slope == FilterSlope::Db24 {
                 lp
             } else {
-                Coeffs::IDENTITY
+                CoeffsF64::IDENTITY
             });
         } else {
-            self.lpf1.set(Coeffs::IDENTITY);
-            self.lpf2.set(Coeffs::IDENTITY);
+            self.lpf1.set(CoeffsF64::IDENTITY);
+            self.lpf2.set(CoeffsF64::IDENTITY);
         }
         self.last = Some(p);
         true
@@ -577,5 +726,39 @@ mod tests {
     #[test]
     fn lpf_min_hz_is_20() {
         assert_eq!(LPF_MIN_HZ, 20.0);
+    }
+
+    #[test]
+    fn low_freq_crossover_is_accurate_at_192khz() {
+        let mut p = ChainParams::default();
+        p.eq_on = false;
+        p.lpf_on = true;
+        p.lpf_hz = 80.0;
+        p.lpf_slope = FilterSlope::Db24;
+        let sr = 192_000u32;
+
+        let measure_rms = |hz: f32| -> f32 {
+            let mut chain = StereoChain::new_with_sample_rate(sr);
+            chain.update(&p);
+            let total = sr as usize; // 1 s
+            let mut sum_sq = 0.0f64;
+            let mut count = 0usize;
+            for i in 0..total {
+                let s = (2.0 * PI * hz * i as f32 / sr as f32).sin();
+                let y = chain.process([s, s])[0];
+                assert!(y.is_finite(), "instabilité filtre à 192 kHz ({hz} Hz)");
+                if i >= total / 2 {
+                    sum_sq += (y as f64) * (y as f64);
+                    count += 1;
+                }
+            }
+            (sum_sq / count as f64).sqrt() as f32
+        };
+
+        let rms_in = std::f32::consts::FRAC_1_SQRT_2;
+        let pass_db = 20.0 * (measure_rms(30.0) / rms_in).log10();
+        let stop_db = 20.0 * (measure_rms(320.0).max(1e-6) / rms_in).log10();
+        assert!(pass_db.abs() < 0.6, "pass_db={pass_db}");
+        assert!(stop_db < -40.0, "stop_db={stop_db}");
     }
 }

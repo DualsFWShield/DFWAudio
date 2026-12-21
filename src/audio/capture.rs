@@ -3,11 +3,11 @@
 //! individuelle (incluant son arbre de processus).
 //! Le signal capté est ramené en 48 kHz stéréo puis poussé dans son `Hub`.
 
-use super::devices::{default_render_endpoint, endpoint_name, open_device};
-use super::format::{decode_stereo_frame, parse_wave_format, stereo_48k, AudioFormat, SampleFormat};
+use super::devices::{default_render_endpoint, default_render_mix_rate, endpoint_name, open_device};
+use super::format::{decode_stereo_frame, parse_wave_format, pcm_simple, AudioFormat};
 use super::output::LatencyMode;
 use super::ComGuard;
-use crate::hub::{Hub, SAMPLE_RATE};
+use crate::hub::Hub;
 use crate::resample::StereoResampler;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -180,7 +180,8 @@ fn finish_session(client: IAudioClient, fmt: AudioFormat) -> Result<Session, Str
         event,
         fmt,
         buffer_frames,
-        resampler: StereoResampler::new(fmt.sample_rate, SAMPLE_RATE),
+        // Conserve la fréquence native de la source (aucun rééchantillonnage destructif).
+        resampler: StereoResampler::new(fmt.sample_rate, fmt.sample_rate),
     })
 }
 
@@ -329,18 +330,32 @@ pub fn activate_process_loopback(target_pid: u32, include: bool) -> Result<IAudi
     Ok(client)
 }
 
-fn open_process_loopback_session(target_pid: u32, include: bool) -> Result<Session, String> {
-    let client = activate_process_loopback(target_pid, include)?;
-    let wf = stereo_48k(SampleFormat::F32);
-    let fmt = parse_wave_format(&wf)?;
-
+fn open_process_loopback_session(
+    target_pid: u32,
+    include: bool,
+    preferred_rate: u32,
+) -> Result<Session, String> {
+    let rates: &[u32] = if preferred_rate != 48_000 && (44_100..=192_000).contains(&preferred_rate) {
+        &[preferred_rate, 48_000]
+    } else {
+        &[48_000]
+    };
     let flags = AUDCLNT_STREAMFLAGS_LOOPBACK
         | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
         | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM;
-    let init = unsafe { client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 0, 0, &wf, None) };
-    init.map_err(|e| format!("initialisation de la capture par processus impossible : {e}"))?;
-
-    finish_session(client, fmt)
+    let mut last_err = String::new();
+    for &rate in rates {
+        let client = activate_process_loopback(target_pid, include)?;
+        let wf = pcm_simple(rate, 2, 32, true);
+        let fmt = parse_wave_format(&wf)?;
+        match unsafe { client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 0, 0, &wf, None) } {
+            Ok(()) => return finish_session(client, fmt),
+            Err(e) => {
+                last_err = format!("initialisation de la capture par processus ({rate} Hz) impossible : {e}");
+            }
+        }
+    }
+    Err(last_err)
 }
 
 // ---------------------------------------------------------------- boucle de capture
@@ -520,6 +535,7 @@ pub fn run_endpoint_capture(
     let session = open_endpoint_session(&enumerator, device_id, is_loopback, latency)?;
     let device_name =
         endpoint_name(&enumerator, device_id).unwrap_or_else(|| "Périphérique audio".to_string());
+    hub.reset_with_rate(session.fmt.sample_rate);
     let info = session.info(is_loopback, false, device_name);
     stream_session(session, None, None, info, hub, stop, info_slot).map(|_| ())
 }
@@ -538,7 +554,14 @@ pub fn run_app_capture(
     if !is_process_alive(pid) {
         return Ok(());
     }
-    let session = open_process_loopback_session(pid, true)?;
+    let preferred_rate = unsafe {
+        CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+    }
+    .ok()
+    .map(|e| default_render_mix_rate(&e))
+    .unwrap_or(48_000);
+    let session = open_process_loopback_session(pid, true, preferred_rate)?;
+    hub.reset_with_rate(session.fmt.sample_rate);
     let info = session.info(true, false, label);
     match stream_session(session, None, Some(pid), info, hub, stop, info_slot) {
         Ok(SessionEnd::Stopped) | Ok(SessionEnd::ProcessExited) | Ok(SessionEnd::DefaultChanged) => {
@@ -592,7 +615,11 @@ pub fn run_system_capture(
             );
         };
 
-        if let Ok(session) = open_process_loopback_session(std::process::id(), false) {
+        let preferred_rate = default_render_mix_rate(&enumerator);
+        if let Ok(session) =
+            open_process_loopback_session(std::process::id(), false, preferred_rate)
+        {
+            hub.reset_with_rate(session.fmt.sample_rate);
             let info = session.info(true, true, default_name.clone());
             match stream_session(
                 session,
@@ -616,6 +643,7 @@ pub fn run_system_capture(
 
         // Repli loopback classique de la sortie par défaut.
         let session = open_endpoint_session(&enumerator, &device_id, true, latency)?;
+        hub.reset_with_rate(session.fmt.sample_rate);
         let info = session.info(true, true, default_name);
         match stream_session(
             session,

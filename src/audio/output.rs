@@ -4,7 +4,9 @@
 //! limiteur doux anti-écrêtage.
 
 use super::devices::open_device;
-use super::format::{stereo_48k, write_stereo_frames, SampleFormat};
+use super::format::{
+    extensible_format, parse_wave_format, pcm_simple, write_stereo_frames_encoded, OutputEncoding,
+};
 use super::volume::output_slider_to_gain;
 use super::ComGuard;
 use crate::engine::EngineEvent;
@@ -21,11 +23,12 @@ use std::sync::Arc;
 use windows::core::Interface;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::{
-    IAudioClient, IAudioClient3, IAudioRenderClient, IMMDeviceEnumerator, MMDeviceEnumerator,
-    AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+    IAudioClient, IAudioClient3, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator,
+    MMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, AUDCLNT_SHAREMODE_EXCLUSIVE,
+    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
     AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
 };
-use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
 use windows::Win32::System::Threading::{
     AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, AvSetMmThreadPriority,
     CreateEventW, WaitForSingleObject, AVRT_PRIORITY_HIGH,
@@ -121,14 +124,18 @@ impl LatencyMode {
         }
     }
 
-    /// Marge du tampon circulaire pour les entrées live.
+    /// Marge cible du tampon circulaire (en ms) pour les entrées live.
+    pub fn target_ms(self) -> f64 {
+        match self {
+            LatencyMode::Low => 30.0,
+            LatencyMode::Balanced => 48.0,
+            LatencyMode::Safe => 96.0,
+        }
+    }
+
+    /// Marge du tampon circulaire en frames (référence 48 kHz).
     pub fn target_frames(self) -> usize {
-        let ms = match self {
-            LatencyMode::Low => 30,
-            LatencyMode::Balanced => 48,
-            LatencyMode::Safe => 96,
-        };
-        ms * SAMPLE_RATE as usize / 1000
+        (self.target_ms() * SAMPLE_RATE as f64 / 1000.0).round() as usize
     }
 }
 
@@ -149,8 +156,8 @@ impl StreamMode {
 
     pub fn description(self) -> &'static str {
         match self {
-            StreamMode::Shared => "Passe par le mixeur Windows, plusieurs apps peuvent jouer. Faible latence via IAudioClient3.",
-            StreamMode::Exclusive => "Accès direct à la carte en 48 kHz stéréo (f32 ou PCM 16 bits). Latence réduite, la sortie est réservée.",
+            StreamMode::Shared => "Passe par le mixeur Windows à la fréquence native du périphérique (32 bits float). Plusieurs apps peuvent jouer.",
+            StreamMode::Exclusive => "Accès direct à la qualité maximale matérielle (jusqu'à 384 kHz · 32f / 32 / 24 / 16 bits). Latence réduite, sortie réservée.",
         }
     }
 }
@@ -159,6 +166,8 @@ impl StreamMode {
 pub struct OutputInfo {
     pub mode_label: String,
     pub format_label: String,
+    pub compact_format_label: String,
+    pub sample_rate: u32,
     pub period_frames: u32,
     pub buffer_frames: u32,
     pub target_lag_ms: f32,
@@ -166,16 +175,17 @@ pub struct OutputInfo {
 
 impl OutputInfo {
     pub fn period_ms(&self) -> f32 {
-        self.period_frames as f32 / (SAMPLE_RATE as f32 / 1000.0)
+        self.period_frames as f32 / (self.sample_rate.max(1) as f32 / 1000.0)
     }
 
     pub fn buffer_ms(&self) -> f32 {
-        self.buffer_frames as f32 / (SAMPLE_RATE as f32 / 1000.0)
+        self.buffer_frames as f32 / (self.sample_rate.max(1) as f32 / 1000.0)
     }
 
     pub fn latency_label(&self) -> String {
         format!(
-            "période {:.1} ms · tampon sortie {:.1} ms · marge {:.0} ms",
+            "{} · période {:.1} ms · tampon sortie {:.1} ms · marge {:.0} ms",
+            self.format_label,
             self.period_ms(),
             self.buffer_ms(),
             self.target_lag_ms
@@ -487,10 +497,11 @@ struct TestGen {
     b5: f32,
     b6: f32,
     phase: f32,
+    sample_rate: f32,
 }
 
 impl TestGen {
-    fn new() -> Self {
+    fn new(sample_rate: u32) -> Self {
         Self {
             rng: 0x1234_5678,
             b0: 0.0,
@@ -501,6 +512,7 @@ impl TestGen {
             b5: 0.0,
             b6: 0.0,
             phase: 0.0,
+            sample_rate: sample_rate.max(1) as f32,
         }
     }
 
@@ -532,7 +544,7 @@ impl TestGen {
     #[inline]
     fn next_sine(&mut self, freq_hz: f32) -> f32 {
         let v = (self.phase * 2.0 * PI).sin() * 0.18;
-        self.phase += freq_hz / SAMPLE_RATE as f32;
+        self.phase += freq_hz / self.sample_rate;
         if self.phase >= 1.0 {
             self.phase -= 1.0;
         }
@@ -607,17 +619,19 @@ struct OutputProcessor {
     smooth_gain_r: f32,
     smooth_coeff: f32,
     peak_smooth: f32,
+    sample_rate: u32,
     test_gen: TestGen,
     master_gain: Arc<AtomicU32>,
 }
 
 impl OutputProcessor {
-    fn new(master_gain: Arc<AtomicU32>) -> Self {
-        let frames = (MAX_DELAY_MS * SAMPLE_RATE as f32 / 1000.0).ceil() as usize + 2;
-        // Constante de lissage ~8 ms à 48 kHz (évite tout clic lors des changements de volume/mute/phase).
-        let smooth_coeff = 1.0 - (-1.0 / (0.008 * SAMPLE_RATE as f32)).exp();
+    fn new(master_gain: Arc<AtomicU32>, sample_rate: u32) -> Self {
+        let sr = sample_rate.max(1);
+        let frames = (MAX_DELAY_MS * sr as f32 / 1000.0).ceil() as usize + 2;
+        // Constante de lissage ~8 ms à la fréquence réelle (évite tout clic).
+        let smooth_coeff = 1.0 - (-1.0 / (0.008 * sr as f32)).exp();
         Self {
-            chain: StereoChain::new(),
+            chain: StereoChain::new_with_sample_rate(sr),
             delay_line: vec![[0.0; 2]; frames],
             delay_write: 0,
             smooth_delay: 0.0,
@@ -625,7 +639,8 @@ impl OutputProcessor {
             smooth_gain_r: 0.0,
             smooth_coeff,
             peak_smooth: 0.0,
-            test_gen: TestGen::new(),
+            sample_rate: sr,
+            test_gen: TestGen::new(sr),
             master_gain,
         }
     }
@@ -655,7 +670,7 @@ impl OutputProcessor {
 
         let target_l = if mute { 0.0 } else { out_gain * master * bal_l * sign };
         let target_r = if mute { 0.0 } else { out_gain * master * bal_r * sign };
-        let target_delay = (ctl.delay_ms() * 0.001 * SAMPLE_RATE as f32)
+        let target_delay = (ctl.delay_ms() * 0.001 * self.sample_rate as f32)
             .clamp(0.0, (self.delay_line.len() - 2) as f32);
         let cap = self.delay_line.len();
         let alpha = self.smooth_coeff;
@@ -745,102 +760,203 @@ fn boost_audio_thread() -> Option<MmcssGuard> {
 }
 
 struct StreamSetup {
-    sample_format: SampleFormat,
+    encoding: OutputEncoding,
+    sample_rate: u32,
     buffer_frames: u32,
     info: OutputInfo,
 }
 
 fn init_shared(client: &IAudioClient, latency: LatencyMode) -> Result<StreamSetup, String> {
-    let fmt = stereo_48k(SampleFormat::F32);
+    // Ouvre à la fréquence native Windows (évite le rééchantillonneur système vers 48 kHz).
+    let mix_rate = unsafe { client.GetMixFormat() }
+        .ok()
+        .map(|ptr| {
+            let parsed = parse_wave_format(ptr).ok().map(|f| f.sample_rate);
+            unsafe { CoTaskMemFree(Some(ptr as _)) };
+            parsed
+        })
+        .flatten()
+        .filter(|&r| (44_100..=384_000).contains(&r))
+        .unwrap_or(SAMPLE_RATE);
+
+    let rates: Vec<u32> = if mix_rate != SAMPLE_RATE {
+        vec![mix_rate, SAMPLE_RATE]
+    } else {
+        vec![SAMPLE_RATE]
+    };
+
     let flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
         | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
         | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-    let mut period_frames = 0u32;
-    let mut low_latency_ok = false;
+    let mut last_err = String::new();
 
-    if let Ok(c3) = client.cast::<IAudioClient3>() {
-        let mut default_period = 0u32;
-        let mut fundamental = 0u32;
-        let mut min_period = 0u32;
-        let mut max_period = 0u32;
-        let got = unsafe {
-            c3.GetSharedModeEnginePeriod(
-                &fmt,
-                &mut default_period,
-                &mut fundamental,
-                &mut min_period,
-                &mut max_period,
-            )
-        };
-        if got.is_ok() {
-            let want = match latency {
-                LatencyMode::Low => min_period,
-                _ => default_period,
+    for rate in rates {
+        let ext = extensible_format(rate, 2, 32, 32, true);
+        let simple = pcm_simple(rate, 2, 32, true);
+        let wf_candidates: [*const WAVEFORMATEX; 2] = [
+            &ext as *const WAVEFORMATEXTENSIBLE as *const WAVEFORMATEX,
+            &simple as *const WAVEFORMATEX,
+        ];
+
+        for wf in wf_candidates {
+            let mut period_frames = 0u32;
+            let mut low_latency_ok = false;
+
+            if let Ok(c3) = client.cast::<IAudioClient3>() {
+                let mut default_period = 0u32;
+                let mut fundamental = 0u32;
+                let mut min_period = 0u32;
+                let mut max_period = 0u32;
+                let got = unsafe {
+                    c3.GetSharedModeEnginePeriod(
+                        wf,
+                        &mut default_period,
+                        &mut fundamental,
+                        &mut min_period,
+                        &mut max_period,
+                    )
+                };
+                if got.is_ok() {
+                    let want = match latency {
+                        LatencyMode::Low => min_period,
+                        _ => default_period,
+                    };
+                    if want > 0 && unsafe { c3.InitializeSharedAudioStream(flags, want, wf, None) }.is_ok() {
+                        period_frames = want;
+                        low_latency_ok = latency == LatencyMode::Low && want <= min_period.max(1);
+                    }
+                }
+            }
+
+            if period_frames == 0 {
+                let ms: i64 = match latency {
+                    LatencyMode::Low => 20,
+                    LatencyMode::Balanced => 40,
+                    LatencyMode::Safe => 80,
+                };
+                match unsafe { client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, ms * 10_000, 0, wf, None) } {
+                    Ok(()) => {
+                        let mut default_period = 0i64;
+                        let mut min_period = 0i64;
+                        let _ = unsafe {
+                            client.GetDevicePeriod(Some(&mut default_period), Some(&mut min_period))
+                        };
+                        period_frames = ((default_period.max(1) as f64 / 10_000_000.0) * rate as f64)
+                            .round()
+                            .max(1.0) as u32;
+                        low_latency_ok = latency == LatencyMode::Low;
+                    }
+                    Err(e) => {
+                        last_err = e.to_string();
+                        continue;
+                    }
+                }
+            }
+
+            let buffer_frames = unsafe { client.GetBufferSize() }
+                .map_err(|e| format!("taille de tampon WASAPI inconnue : {e}"))?;
+            let mode_label = if low_latency_ok {
+                "Partagé · basse latence"
+            } else {
+                "Partagé"
+            }
+            .to_string();
+            let info = OutputInfo {
+                mode_label,
+                format_label: OutputEncoding::F32.quality_label(rate),
+                compact_format_label: OutputEncoding::F32.compact_label(rate),
+                sample_rate: rate,
+                period_frames,
+                buffer_frames,
+                target_lag_ms: latency.target_ms() as f32,
             };
-            if want > 0 {
-                let init = unsafe { c3.InitializeSharedAudioStream(flags, want, &fmt, None) };
-                if init.is_ok() {
-                    period_frames = want;
-                    low_latency_ok = latency == LatencyMode::Low && want <= min_period.max(1);
+            return Ok(StreamSetup {
+                encoding: OutputEncoding::F32,
+                sample_rate: rate,
+                buffer_frames,
+                info,
+            });
+        }
+    }
+
+    Err(format!("initialisation WASAPI partagée impossible : {last_err}"))
+}
+
+#[derive(Clone, Copy)]
+enum ExclusiveWaveFmt {
+    Extensible(WAVEFORMATEXTENSIBLE),
+    Simple(WAVEFORMATEX),
+}
+
+impl ExclusiveWaveFmt {
+    fn as_ptr(&self) -> *const WAVEFORMATEX {
+        match self {
+            ExclusiveWaveFmt::Extensible(e) => e as *const WAVEFORMATEXTENSIBLE as *const WAVEFORMATEX,
+            ExclusiveWaveFmt::Simple(s) => s as *const WAVEFORMATEX,
+        }
+    }
+}
+
+const AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED_HR: i32 = 0x8889_0019_u32 as i32;
+
+fn init_exclusive(
+    device: &IMMDevice,
+    latency: LatencyMode,
+) -> Result<(IAudioClient, StreamSetup), String> {
+    let probe_client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }
+        .map_err(|e| format!("activation de la sortie impossible : {e}"))?;
+
+    const RATES: [u32; 8] = [
+        384_000, 352_800, 192_000, 176_400, 96_000, 88_200, 48_000, 44_100,
+    ];
+    // Priorité qualité maximale : d'abord les formats ≥ 24 bits (meilleur taux en tête),
+    // puis seulement le 16 bits si le matériel ne supporte rien de supérieur.
+    const HIRES_ENCODINGS: [OutputEncoding; 4] = [
+        OutputEncoding::F32,
+        OutputEncoding::I32,
+        OutputEncoding::I24In32,
+        OutputEncoding::I24Packed,
+    ];
+    const FALLBACK_ENCODINGS: [OutputEncoding; 1] = [OutputEncoding::I16];
+
+    let mut candidates: Vec<(u32, OutputEncoding, ExclusiveWaveFmt)> = Vec::new();
+    for tier in [HIRES_ENCODINGS.as_slice(), FALLBACK_ENCODINGS.as_slice()] {
+        for &rate in &RATES {
+            for &enc in tier {
+                let (vb, cb, is_float) = enc.spec();
+                let ext = ExclusiveWaveFmt::Extensible(extensible_format(rate, 2, vb, cb, is_float));
+                if unsafe {
+                    probe_client.IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, ext.as_ptr(), None)
+                }
+                .0 == 0
+                {
+                    candidates.push((rate, enc, ext));
+                    continue;
+                }
+                if matches!(enc, OutputEncoding::F32 | OutputEncoding::I32 | OutputEncoding::I16) {
+                    let simple = ExclusiveWaveFmt::Simple(pcm_simple(rate, 2, cb, is_float));
+                    if unsafe {
+                        probe_client.IsFormatSupported(
+                            AUDCLNT_SHAREMODE_EXCLUSIVE,
+                            simple.as_ptr(),
+                            None,
+                        )
+                    }
+                    .0 == 0
+                    {
+                        candidates.push((rate, enc, simple));
+                    }
                 }
             }
         }
     }
 
-    if period_frames == 0 {
-        let ms: i64 = match latency {
-            LatencyMode::Low => 20,
-            LatencyMode::Balanced => 40,
-            LatencyMode::Safe => 80,
-        };
-        unsafe {
-            client
-                .Initialize(
-                    AUDCLNT_SHAREMODE_SHARED,
-                    flags,
-                    ms * 10_000,
-                    0,
-                    &fmt,
-                    None,
-                )
-                .map_err(|e| format!("initialisation WASAPI partagée impossible : {e}"))?;
-        }
-        let mut default_period = 0i64;
-        let mut min_period = 0i64;
-        let _ = unsafe { client.GetDevicePeriod(Some(&mut default_period), Some(&mut min_period)) };
-        period_frames = ((default_period.max(1) as f64 / 10_000_000.0) * SAMPLE_RATE as f64)
-            .round()
-            .max(1.0) as u32;
-        low_latency_ok = latency == LatencyMode::Low;
-    }
-
-    let buffer_frames = unsafe { client.GetBufferSize() }
-        .map_err(|e| format!("taille de tampon WASAPI inconnue : {e}"))?;
-    let mode_label = if low_latency_ok {
-        "Partagé · basse latence"
-    } else {
-        "Partagé"
-    }
-    .to_string();
-    let info = OutputInfo {
-        mode_label,
-        format_label: "48 kHz · f32 · 2 can.".into(),
-        period_frames,
-        buffer_frames,
-        target_lag_ms: latency.target_frames() as f32 / (SAMPLE_RATE as f32 / 1000.0),
-    };
-    Ok(StreamSetup {
-        sample_format: SampleFormat::F32,
-        buffer_frames,
-        info,
-    })
-}
-
-fn init_exclusive(client: &IAudioClient, latency: LatencyMode) -> Result<StreamSetup, String> {
     let mut default_period = 0i64;
     let mut min_period = 0i64;
-    unsafe { client.GetDevicePeriod(Some(&mut default_period), Some(&mut min_period)) }
+    unsafe { probe_client.GetDevicePeriod(Some(&mut default_period), Some(&mut min_period)) }
         .map_err(|e| format!("période du périphérique inconnue : {e}"))?;
+    drop(probe_client);
+
     let min_period = min_period.max(1);
     let default_period = default_period.max(min_period);
     let periods: Vec<i64> = if latency == LatencyMode::Low {
@@ -857,14 +973,12 @@ fn init_exclusive(client: &IAudioClient, latency: LatencyMode) -> Result<StreamS
     let factors: [i64; 4] = [1, 2, 4, 8];
     let mut last_err = String::new();
 
-    for sample_format in [SampleFormat::F32, SampleFormat::I16] {
-        let fmt = stereo_48k(sample_format);
-        let hr = unsafe { client.IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &fmt, None) };
-        if hr.0 != 0 {
-            continue;
-        }
+    for (rate, encoding, wf) in candidates {
         for &hns_period in &periods {
             for factor in factors {
+                let Ok(client) = (unsafe { device.Activate::<IAudioClient>(CLSCTX_ALL, None) }) else {
+                    continue;
+                };
                 let hns_buffer = hns_period.saturating_mul(factor);
                 let init = unsafe {
                     client.Initialize(
@@ -872,7 +986,7 @@ fn init_exclusive(client: &IAudioClient, latency: LatencyMode) -> Result<StreamS
                         AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
                         hns_buffer,
                         hns_period,
-                        &fmt,
+                        wf.as_ptr(),
                         None,
                     )
                 };
@@ -881,23 +995,73 @@ fn init_exclusive(client: &IAudioClient, latency: LatencyMode) -> Result<StreamS
                         let buffer_frames = unsafe { client.GetBufferSize() }.map_err(|e| {
                             format!("taille de tampon exclusif inconnue : {e}")
                         })?;
-                        let period_frames = ((hns_period as f64 / 10_000_000.0)
-                            * SAMPLE_RATE as f64)
+                        let period_frames = ((hns_period as f64 / 10_000_000.0) * rate as f64)
                             .round()
                             .max(1.0) as u32;
                         let info = OutputInfo {
                             mode_label: "Exclusif".into(),
-                            format_label: format!("48 kHz · {} · 2 can.", sample_format.label()),
+                            format_label: encoding.quality_label(rate),
+                            compact_format_label: encoding.compact_label(rate),
+                            sample_rate: rate,
                             period_frames,
                             buffer_frames,
-                            target_lag_ms: latency.target_frames() as f32
-                                / (SAMPLE_RATE as f32 / 1000.0),
+                            target_lag_ms: latency.target_ms() as f32,
                         };
-                        return Ok(StreamSetup {
-                            sample_format,
-                            buffer_frames,
-                            info,
-                        });
+                        return Ok((
+                            client,
+                            StreamSetup {
+                                encoding,
+                                sample_rate: rate,
+                                buffer_frames,
+                                info,
+                            },
+                        ));
+                    }
+                    Err(e) if e.code().0 == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED_HR => {
+                        // Réalignement obligatoire Windows pour certains DAC USB / HDAudio.
+                        if let Ok(aligned_frames) = unsafe { client.GetBufferSize() } {
+                            let aligned_hns =
+                                ((aligned_frames as f64 * 10_000_000.0 / rate as f64) + 0.5) as i64;
+                            drop(client);
+                            if let Ok(client2) =
+                                unsafe { device.Activate::<IAudioClient>(CLSCTX_ALL, None) }
+                            {
+                                let retry = unsafe {
+                                    client2.Initialize(
+                                        AUDCLNT_SHAREMODE_EXCLUSIVE,
+                                        AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                        aligned_hns,
+                                        aligned_hns,
+                                        wf.as_ptr(),
+                                        None,
+                                    )
+                                };
+                                if retry.is_ok() {
+                                    let buffer_frames = unsafe { client2.GetBufferSize() }
+                                        .unwrap_or(aligned_frames);
+                                    let info = OutputInfo {
+                                        mode_label: "Exclusif".into(),
+                                        format_label: encoding.quality_label(rate),
+                                        compact_format_label: encoding.compact_label(rate),
+                                        sample_rate: rate,
+                                        period_frames: buffer_frames,
+                                        buffer_frames,
+                                        target_lag_ms: latency.target_ms() as f32,
+                                    };
+                                    return Ok((
+                                        client2,
+                                        StreamSetup {
+                                            encoding,
+                                            sample_rate: rate,
+                                            buffer_frames,
+                                            info,
+                                        },
+                                    ));
+                                } else if let Err(e2) = retry {
+                                    last_err = e2.to_string();
+                                }
+                            }
+                        }
                     }
                     Err(e) => last_err = e.to_string(),
                 }
@@ -906,9 +1070,9 @@ fn init_exclusive(client: &IAudioClient, latency: LatencyMode) -> Result<StreamS
     }
 
     Err(format!(
-        "mode exclusif refusé par le périphérique en 48 kHz stéréo ({}). Utilisez le mode partagé.{}",
+        "mode exclusif refusé par le périphérique ({}). Utilisez le mode partagé.{}",
         if last_err.is_empty() {
-            "format non supporté"
+            "aucun format supporté"
         } else {
             "initialisation impossible"
         },
@@ -920,11 +1084,12 @@ fn init_exclusive(client: &IAudioClient, latency: LatencyMode) -> Result<StreamS
     ))
 }
 
-/// Mixe tous les taps assignés à cette sortie dans `mix_buf`.
+/// Mixe tous les taps assignés à cette sortie dans `mix_buf` (au taux de la sortie).
 fn mix_taps(
     taps: &TapList,
     states: &mut HashMap<String, ReadState>,
-    target_lag: usize,
+    target_lag_ms: f64,
+    out_sample_rate: u32,
     mix_buf: &mut [[f32; 2]],
     tmp_buf: &mut [[f32; 2]],
 ) {
@@ -946,10 +1111,14 @@ fn mix_taps(
         };
         if tap.mute.load(Ordering::Relaxed) {
             // Avance quand même le curseur pour éviter une désynchronisation au démute.
-            let _ = tap.hub.read_live_frames(state, target_lag, tmp_buf);
+            let _ = tap
+                .hub
+                .read_live_frames_at_rate(state, target_lag_ms, out_sample_rate, tmp_buf);
             continue;
         }
-        let n = tap.hub.read_live_frames(state, target_lag, tmp_buf);
+        let n = tap
+            .hub
+            .read_live_frames_at_rate(state, target_lag_ms, out_sample_rate, tmp_buf);
         if n == 0 {
             continue;
         }
@@ -969,8 +1138,9 @@ fn write_block(
     taps: &TapList,
     tap_states: &mut HashMap<String, ReadState>,
     processor: &mut OutputProcessor,
-    sample_format: SampleFormat,
-    target_lag: usize,
+    encoding: OutputEncoding,
+    out_sample_rate: u32,
+    target_lag_ms: f64,
     scratch_in: &mut [[f32; 2]],
     scratch_tmp: &mut [[f32; 2]],
     scratch_out: &mut [[f32; 2]],
@@ -979,7 +1149,8 @@ fn write_block(
     mix_taps(
         taps,
         tap_states,
-        target_lag,
+        target_lag_ms,
+        out_sample_rate,
         &mut scratch_in[..n],
         &mut scratch_tmp[..n],
     );
@@ -987,7 +1158,7 @@ fn write_block(
     ctl.set_peak(peak);
     let data = unsafe { render.GetBuffer(n as u32) }
         .map_err(|e| format!("GetBuffer WASAPI impossible : {e}"))?;
-    unsafe { write_stereo_frames(data, &scratch_out[..n], sample_format) };
+    unsafe { write_stereo_frames_encoded(data, &scratch_out[..n], encoding) };
     unsafe { render.ReleaseBuffer(n as u32, 0) }
         .map_err(|e| format!("ReleaseBuffer WASAPI impossible : {e}"))?;
     Ok(n)
@@ -1001,9 +1172,10 @@ fn fill_available(
     taps: &TapList,
     tap_states: &mut HashMap<String, ReadState>,
     processor: &mut OutputProcessor,
-    sample_format: SampleFormat,
+    encoding: OutputEncoding,
+    out_sample_rate: u32,
     buffer_frames: u32,
-    target_lag: usize,
+    target_lag_ms: f64,
     scratch_in: &mut [[f32; 2]],
     scratch_tmp: &mut [[f32; 2]],
     scratch_out: &mut [[f32; 2]],
@@ -1011,17 +1183,19 @@ fn fill_available(
     let padding = unsafe { client.GetCurrentPadding() }
         .map_err(|e| format!("lecture du padding WASAPI impossible : {e}"))?;
     let mut remaining = buffer_frames.saturating_sub(padding) as usize;
+    let block_cap = scratch_in.len();
     let mut written_total = 0usize;
     while remaining > 0 {
-        let n = remaining.min(MAX_CALLBACK_FRAMES);
+        let n = remaining.min(block_cap);
         written_total += write_block(
             render,
             ctl,
             taps,
             tap_states,
             processor,
-            sample_format,
-            target_lag,
+            encoding,
+            out_sample_rate,
+            target_lag_ms,
             scratch_in,
             scratch_tmp,
             scratch_out,
@@ -1039,24 +1213,27 @@ fn fill_fixed(
     taps: &TapList,
     tap_states: &mut HashMap<String, ReadState>,
     processor: &mut OutputProcessor,
-    sample_format: SampleFormat,
-    target_lag: usize,
+    encoding: OutputEncoding,
+    out_sample_rate: u32,
+    target_lag_ms: f64,
     scratch_in: &mut [[f32; 2]],
     scratch_tmp: &mut [[f32; 2]],
     scratch_out: &mut [[f32; 2]],
     mut frames: usize,
 ) -> Result<usize, String> {
+    let block_cap = scratch_in.len();
     let mut written_total = 0usize;
     while frames > 0 {
-        let n = frames.min(MAX_CALLBACK_FRAMES);
+        let n = frames.min(block_cap);
         written_total += write_block(
             render,
             ctl,
             taps,
             tap_states,
             processor,
-            sample_format,
-            target_lag,
+            encoding,
+            out_sample_rate,
+            target_lag_ms,
             scratch_in,
             scratch_tmp,
             scratch_out,
@@ -1097,12 +1274,15 @@ fn run_output_inner(
         unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
             .map_err(|e| format!("énumérateur WASAPI indisponible : {e}"))?;
     let device = open_device(&enumerator, device_id)?;
-    let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }
-        .map_err(|e| format!("activation de la sortie impossible : {e}"))?;
 
-    let setup = match mode {
-        StreamMode::Shared => init_shared(&client, latency)?,
-        StreamMode::Exclusive => init_exclusive(&client, latency)?,
+    let (client, setup) = match mode {
+        StreamMode::Shared => {
+            let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }
+                .map_err(|e| format!("activation de la sortie impossible : {e}"))?;
+            let setup = init_shared(&client, latency)?;
+            (client, setup)
+        }
+        StreamMode::Exclusive => init_exclusive(&device, latency)?,
     };
 
     let event = EventHandle(
@@ -1115,12 +1295,13 @@ fn run_output_inner(
         .map_err(|e| format!("service de rendu WASAPI indisponible : {e}"))?;
 
     ctl.set_info(setup.info.clone());
-    let target_lag = latency.target_frames();
+    let target_lag_ms = latency.target_ms();
+    let scratch_len = MAX_CALLBACK_FRAMES.max(setup.buffer_frames as usize);
     let mut tap_states: HashMap<String, ReadState> = HashMap::new();
-    let mut processor = OutputProcessor::new(master_gain.clone());
-    let mut scratch_in = vec![[0.0f32; 2]; MAX_CALLBACK_FRAMES];
-    let mut scratch_tmp = vec![[0.0f32; 2]; MAX_CALLBACK_FRAMES];
-    let mut scratch_out = vec![[0.0f32; 2]; MAX_CALLBACK_FRAMES];
+    let mut processor = OutputProcessor::new(master_gain.clone(), setup.sample_rate);
+    let mut scratch_in = vec![[0.0f32; 2]; scratch_len];
+    let mut scratch_tmp = vec![[0.0f32; 2]; scratch_len];
+    let mut scratch_out = vec![[0.0f32; 2]; scratch_len];
 
     let result = (|| -> Result<(), String> {
         let exclusive = mode == StreamMode::Exclusive;
@@ -1131,8 +1312,9 @@ fn run_output_inner(
                 taps,
                 &mut tap_states,
                 &mut processor,
-                setup.sample_format,
-                target_lag,
+                setup.encoding,
+                setup.sample_rate,
+                target_lag_ms,
                 &mut scratch_in,
                 &mut scratch_tmp,
                 &mut scratch_out,
@@ -1146,9 +1328,10 @@ fn run_output_inner(
                 taps,
                 &mut tap_states,
                 &mut processor,
-                setup.sample_format,
+                setup.encoding,
+                setup.sample_rate,
                 setup.buffer_frames,
-                target_lag,
+                target_lag_ms,
                 &mut scratch_in,
                 &mut scratch_tmp,
                 &mut scratch_out,
@@ -1172,8 +1355,9 @@ fn run_output_inner(
                         taps,
                         &mut tap_states,
                         &mut processor,
-                        setup.sample_format,
-                        target_lag,
+                        setup.encoding,
+                        setup.sample_rate,
+                        target_lag_ms,
                         &mut scratch_in,
                         &mut scratch_tmp,
                         &mut scratch_out,
@@ -1188,9 +1372,10 @@ fn run_output_inner(
                     taps,
                     &mut tap_states,
                     &mut processor,
-                    setup.sample_format,
+                    setup.encoding,
+                    setup.sample_rate,
                     setup.buffer_frames,
-                    target_lag,
+                    target_lag_ms,
                     &mut scratch_in,
                     &mut scratch_tmp,
                     &mut scratch_out,
@@ -1306,7 +1491,7 @@ mod tests {
 
     fn render_settled(ctl: &OutputControl, master: f32, input_val: [f32; 2]) -> [f32; 2] {
         let master_gain = Arc::new(AtomicU32::new(master.to_bits()));
-        let mut proc = OutputProcessor::new(master_gain);
+        let mut proc = OutputProcessor::new(master_gain, SAMPLE_RATE);
         let mut input = vec![input_val; 2048];
         let mut out = vec![[0.0f32; 2]; 2048];
         proc.process_block(ctl, &mut input, &mut out);
@@ -1367,10 +1552,27 @@ mod tests {
         ctl.set_eq_enabled(false);
         ctl.set_test_signal(TestSignal::Sine440);
         let master_gain = Arc::new(AtomicU32::new(1.0f32.to_bits()));
-        let mut proc = OutputProcessor::new(master_gain);
+        let mut proc = OutputProcessor::new(master_gain, SAMPLE_RATE);
         let mut input = vec![[0.0f32; 2]; 2048];
         let mut out = vec![[0.0f32; 2]; 2048];
         let peak = proc.process_block(&ctl, &mut input, &mut out);
         assert!(peak > 0.1 && peak < 0.25, "peak={peak}");
+    }
+
+    #[test]
+    fn output_processor_works_at_192khz() {
+        let ctl = OutputControl::new();
+        ctl.set_eq_enabled(false);
+        ctl.set_lpf_enabled(true);
+        ctl.set_lpf_hz(80.0);
+        ctl.set_lpf_slope(FilterSlope::Db24);
+        ctl.set_test_signal(TestSignal::Sine440);
+        let master_gain = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+        let mut proc = OutputProcessor::new(master_gain, 192_000);
+        let mut input = vec![[0.0f32; 2]; 8192];
+        let mut out = vec![[0.0f32; 2]; 8192];
+        let peak = proc.process_block(&ctl, &mut input, &mut out);
+        // Un sinus 440 Hz (amplitude 0.18) après LPF 80 Hz LR4 à 192 kHz doit être très atténué.
+        assert!(peak.is_finite() && peak < 0.01, "peak={peak}");
     }
 }

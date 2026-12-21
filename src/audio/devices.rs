@@ -572,6 +572,21 @@ pub fn default_render_id(enumerator: &IMMDeviceEnumerator) -> Option<String> {
     device_id(&device)
 }
 
+/// Retourne la fréquence d'échantillonnage native de la sortie par défaut Windows
+/// (bornée à `[44_100, 192_000]`, repli `48_000`).
+pub fn default_render_mix_rate(enumerator: &IMMDeviceEnumerator) -> u32 {
+    let Ok(device) = (unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }) else {
+        return 48_000;
+    };
+    let fmt = unsafe { device.OpenPropertyStore(STGM_READ) }
+        .ok()
+        .and_then(|s| read_store_device_format(&s))
+        .or_else(|| endpoint_mix_format(&device));
+    fmt.map(|f| f.sample_rate)
+        .filter(|&r| (44_100..=192_000).contains(&r))
+        .unwrap_or(48_000)
+}
+
 pub fn endpoint_name(enumerator: &IMMDeviceEnumerator, id: &str) -> Option<String> {
     let device = open_device(enumerator, id).ok()?;
     friendly_name(&device)

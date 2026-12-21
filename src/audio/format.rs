@@ -277,30 +277,129 @@ pub unsafe fn decode_stereo_frame(
     }
 }
 
-/// Écrit des frames stéréo dans un buffer WASAPI (float32 ou PCM 16 bits).
+/// Encodage de sortie négocié avec le pilote WASAPI (du 32f jusqu'au 16 bits).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputEncoding {
+    F32,
+    I32,
+    I24In32,
+    I24Packed,
+    I16,
+}
+
+impl OutputEncoding {
+    pub fn label(self) -> &'static str {
+        match self {
+            OutputEncoding::F32 => "32 bits float",
+            OutputEncoding::I32 => "32 bits",
+            OutputEncoding::I24In32 | OutputEncoding::I24Packed => "24 bits",
+            OutputEncoding::I16 => "16 bits",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            OutputEncoding::F32 => "32f",
+            OutputEncoding::I32 => "32b",
+            OutputEncoding::I24In32 | OutputEncoding::I24Packed => "24b",
+            OutputEncoding::I16 => "16b",
+        }
+    }
+
+    /// `(valid_bits, container_bits, is_float)`
+    pub fn spec(self) -> (u16, u16, bool) {
+        match self {
+            OutputEncoding::F32 => (32, 32, true),
+            OutputEncoding::I32 => (32, 32, false),
+            OutputEncoding::I24In32 => (24, 32, false),
+            OutputEncoding::I24Packed => (24, 24, false),
+            OutputEncoding::I16 => (16, 16, false),
+        }
+    }
+
+    pub fn quality_label(self, sample_rate: u32) -> String {
+        format!("{} · {} kHz", self.label(), format_khz(sample_rate))
+    }
+
+    pub fn compact_label(self, sample_rate: u32) -> String {
+        format!("{} · {} kHz", self.short_label(), format_khz(sample_rate))
+    }
+}
+
+/// Écrit des frames stéréo dans un buffer WASAPI selon l'encodage exact négocié.
 ///
 /// # Safety
-/// `dst` doit pouvoir recevoir `frames.len()` frames au format `fmt`.
+/// `dst` doit pouvoir recevoir `frames.len()` frames au format `enc`.
 #[inline]
-pub unsafe fn write_stereo_frames(dst: *mut u8, frames: &[[f32; 2]], fmt: SampleFormat) {
-    match fmt {
-        SampleFormat::F32 => {
+pub unsafe fn write_stereo_frames_encoded(
+    dst: *mut u8,
+    frames: &[[f32; 2]],
+    enc: OutputEncoding,
+) {
+    match enc {
+        OutputEncoding::F32 => {
             let out = dst as *mut f32;
             for (i, f) in frames.iter().enumerate() {
                 *out.add(i * 2) = f[0];
                 *out.add(i * 2 + 1) = f[1];
             }
         }
-        _ => {
+        OutputEncoding::I32 => {
+            let out = dst as *mut i32;
+            for (i, f) in frames.iter().enumerate() {
+                let l = ((f[0] as f64).clamp(-1.0, 1.0) * 2_147_483_647.0).round() as i32;
+                let r = ((f[1] as f64).clamp(-1.0, 1.0) * 2_147_483_647.0).round() as i32;
+                *out.add(i * 2) = l;
+                *out.add(i * 2 + 1) = r;
+            }
+        }
+        OutputEncoding::I24In32 => {
+            let out = dst as *mut i32;
+            for (i, f) in frames.iter().enumerate() {
+                let l = (f[0].clamp(-1.0, 1.0) * 8_388_607.0).round() as i32;
+                let r = (f[1].clamp(-1.0, 1.0) * 8_388_607.0).round() as i32;
+                *out.add(i * 2) = l << 8;
+                *out.add(i * 2 + 1) = r << 8;
+            }
+        }
+        OutputEncoding::I24Packed => {
+            for (i, f) in frames.iter().enumerate() {
+                let l = (f[0].clamp(-1.0, 1.0) * 8_388_607.0).round() as i32;
+                let r = (f[1].clamp(-1.0, 1.0) * 8_388_607.0).round() as i32;
+                let o = i * 6;
+                *dst.add(o) = l as u8;
+                *dst.add(o + 1) = (l >> 8) as u8;
+                *dst.add(o + 2) = (l >> 16) as u8;
+                *dst.add(o + 3) = r as u8;
+                *dst.add(o + 4) = (r >> 8) as u8;
+                *dst.add(o + 5) = (r >> 16) as u8;
+            }
+        }
+        OutputEncoding::I16 => {
             let out = dst as *mut i16;
             for (i, f) in frames.iter().enumerate() {
-                let l = (f[0].clamp(-1.0, 1.0) * 32767.0).round() as i16;
-                let r = (f[1].clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                let l = (f[0].clamp(-1.0, 1.0) * 32_767.0).round() as i16;
+                let r = (f[1].clamp(-1.0, 1.0) * 32_767.0).round() as i16;
                 *out.add(i * 2) = l;
                 *out.add(i * 2 + 1) = r;
             }
         }
     }
+}
+
+/// Écrit des frames stéréo dans un buffer WASAPI (float32 ou PCM 16/24/32 bits).
+///
+/// # Safety
+/// `dst` doit pouvoir recevoir `frames.len()` frames au format `fmt`.
+#[inline]
+pub unsafe fn write_stereo_frames(dst: *mut u8, frames: &[[f32; 2]], fmt: SampleFormat) {
+    let enc = match fmt {
+        SampleFormat::F32 => OutputEncoding::F32,
+        SampleFormat::I32 => OutputEncoding::I32,
+        SampleFormat::I24 => OutputEncoding::I24In32,
+        SampleFormat::I16 => OutputEncoding::I16,
+    };
+    write_stereo_frames_encoded(dst, frames, enc);
 }
 
 #[cfg(test)]
@@ -374,5 +473,70 @@ mod tests {
         let (l, r) = unsafe { decode_stereo_frame(raw.as_ptr(), 1, &fmt) };
         assert!((l - 0.0).abs() < 1e-6);
         assert!((r - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn write_encoded_roundtrips_all_pcm_formats() {
+        let frames = [[0.5f32, -0.5], [-0.25, 0.75]];
+
+        // I32
+        let mut buf32 = [0u8; 16];
+        unsafe { write_stereo_frames_encoded(buf32.as_mut_ptr(), &frames, OutputEncoding::I32) };
+        let f32_fmt = AudioFormat {
+            sample_rate: 192_000,
+            channels: 2,
+            block_align: 8,
+            format: SampleFormat::I32,
+            bits: 32,
+            valid_bits: 32,
+        };
+        let (l, r) = unsafe { decode_stereo_frame(buf32.as_ptr(), 1, &f32_fmt) };
+        assert!((l + 0.25).abs() < 1e-6 && (r - 0.75).abs() < 1e-6);
+
+        // I24In32 (MSB-aligned)
+        let mut buf24_32 = [0u8; 16];
+        unsafe {
+            write_stereo_frames_encoded(buf24_32.as_mut_ptr(), &frames, OutputEncoding::I24In32)
+        };
+        let f24_32 = AudioFormat {
+            sample_rate: 192_000,
+            channels: 2,
+            block_align: 8,
+            format: SampleFormat::I24,
+            bits: 32,
+            valid_bits: 24,
+        };
+        let (l, r) = unsafe { decode_stereo_frame(buf24_32.as_ptr(), 0, &f24_32) };
+        assert!((l - 0.5).abs() < 1e-5 && (r + 0.5).abs() < 1e-5);
+
+        // I24Packed (3 bytes/sample)
+        let mut buf24p = [0u8; 12];
+        unsafe {
+            write_stereo_frames_encoded(buf24p.as_mut_ptr(), &frames, OutputEncoding::I24Packed)
+        };
+        let f24p = AudioFormat {
+            sample_rate: 96_000,
+            channels: 2,
+            block_align: 6,
+            format: SampleFormat::I24,
+            bits: 24,
+            valid_bits: 24,
+        };
+        let (l, r) = unsafe { decode_stereo_frame(buf24p.as_ptr(), 1, &f24p) };
+        assert!((l + 0.25).abs() < 1e-5 && (r - 0.75).abs() < 1e-5);
+
+        // I16
+        let mut buf16 = [0u8; 8];
+        unsafe { write_stereo_frames_encoded(buf16.as_mut_ptr(), &frames, OutputEncoding::I16) };
+        let f16 = AudioFormat {
+            sample_rate: 48_000,
+            channels: 2,
+            block_align: 4,
+            format: SampleFormat::I16,
+            bits: 16,
+            valid_bits: 16,
+        };
+        let (l, r) = unsafe { decode_stereo_frame(buf16.as_ptr(), 0, &f16) };
+        assert!((l - 0.5).abs() < 1e-3 && (r + 0.5).abs() < 1e-3);
     }
 }

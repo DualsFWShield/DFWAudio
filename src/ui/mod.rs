@@ -797,7 +797,14 @@ impl App {
                     });
 
                     let dev_info = self.core.device_info(id);
-                    let quality_line = match (dev_info, ctl.info()) {
+                    let live_info = ctl.info();
+                    let quality_line = match (dev_info, &live_info) {
+                        (_, Some(info)) if info.mode_label == "Exclusif" => format!(
+                            "{} · {} · {}",
+                            info.compact_format_label,
+                            info.mode_label,
+                            fmt_ms(info.period_ms())
+                        ),
                         (Some(dev), Some(info)) => format!(
                             "{} · {} · {}",
                             dev.compact_quality_summary(),
@@ -805,19 +812,31 @@ impl App {
                             fmt_ms(info.period_ms())
                         ),
                         (Some(dev), None) => format!("{} · démarrage…", dev.compact_quality_summary()),
-                        (None, Some(info)) => {
-                            format!("{} · {}", info.mode_label, fmt_ms(info.period_ms()))
-                        }
+                        (None, Some(info)) => format!(
+                            "{} · {} · {}",
+                            info.compact_format_label,
+                            info.mode_label,
+                            fmt_ms(info.period_ms())
+                        ),
                         (None, None) => "démarrage…".to_string(),
                     };
                     let mut hover_tip = full.clone();
+                    if let Some(info) = &live_info {
+                        hover_tip.push_str(&format!(
+                            "\nFlux actif : {} ({})",
+                            info.format_label, info.mode_label
+                        ));
+                        hover_tip.push_str(&format!(
+                            "\nDSP interne : {} kHz · 64 bits",
+                            crate::audio::format::format_khz(info.sample_rate)
+                        ));
+                    }
                     if let Some(dev) = dev_info {
-                        hover_tip.push_str(&format!("\nQualité : {}", dev.quality_summary()));
+                        hover_tip.push_str(&format!("\nQualité Windows : {}", dev.quality_summary()));
                         if let Some(sup) = dev.supported_summary() {
                             hover_tip.push_str(&format!("\nFormats supportés : {sup}"));
                         }
                     }
-                    hover_tip.push_str("\nDSP interne : 48 kHz · 32 bits float");
                     ui.label(RichText::new(quality_line).size(10.0).color(DIM))
                         .on_hover_text(hover_tip);
 
@@ -1416,14 +1435,22 @@ impl App {
             if resp.changed() {
                 ctl.set_alias(Some(alias_buf.clone()));
             }
-            if let Some(info) = ctl.info() {
+            let live_info = ctl.info();
+            if let Some(info) = &live_info {
                 badge(ui, info.mode_label.clone(), accent);
+                badge(ui, format!("Flux : {}", info.format_label), OK);
             } else {
                 badge(ui, "démarrage…", WARN);
             }
             if let Some(dev) = &dev_snapshot {
-                if let Some(cur) = dev.format {
-                    badge(ui, format!("Sortie : {}", cur.quality_label()), OK);
+                let show_win_cur = live_info
+                    .as_ref()
+                    .map(|i| i.mode_label != "Exclusif")
+                    .unwrap_or(true);
+                if show_win_cur {
+                    if let Some(cur) = dev.format {
+                        badge(ui, format!("Sortie : {}", cur.quality_label()), OK);
+                    }
                 }
                 if let (Some(cur), Some(max)) = (dev.format, dev.max_format) {
                     if max.quality_rank() > cur.quality_rank() {
@@ -1449,7 +1476,9 @@ impl App {
         if let Some(info) = ctl.info() {
             ui.label(
                 RichText::new(format!(
-                    "Moteur DSP 48 kHz f32 · période {} · tampon {} · marge {}",
+                    "DSP {} kHz · 64 bits · {} · période {} · tampon {} · marge {}",
+                    crate::audio::format::format_khz(info.sample_rate),
+                    info.format_label,
                     fmt_ms(info.period_ms()),
                     fmt_ms(info.buffer_ms()),
                     fmt_ms(info.target_lag_ms),

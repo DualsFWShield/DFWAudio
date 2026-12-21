@@ -1,16 +1,17 @@
-//! Tampon circulaire stéréo 48 kHz (live uniquement) avec pré-buffering,
-//! interpolation cubique Catmull-Rom, récupération douce sur underrun et
-//! contrôleur PI de dérive d'horloge (clock drift) entre cartes son indépendantes.
+//! Tampon circulaire stéréo multi-fréquence (jusqu'à 384 kHz) avec pré-buffering,
+//! interpolation cubique Catmull-Rom, anti-aliasing sinc fenêtré Hann en
+//! downsampling, récupération douce sur underrun et contrôleur PI de dérive
+//! d'horloge (clock drift) entre cartes son indépendantes.
 
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 pub const SAMPLE_RATE: u32 = 48_000;
-pub const RING_SECONDS: usize = 2;
-pub const RING_FRAMES: usize = SAMPLE_RATE as usize * RING_SECONDS;
+/// Capacité : 2 s à 192 kHz, 1 s à 384 kHz, 8 s à 48 kHz (~3 Mo par route).
+pub const RING_FRAMES: usize = 384_000;
 
 /// Seuil au-delà duquel on recale brutalement (avec fondu) : +200 ms.
-const RESYNC_EXCESS_FRAMES: f64 = 9_600.0;
+const RESYNC_EXCESS_SEC: f64 = 0.200;
 /// Variation maximale de vitesse : ±0,15 % (±1500 ppm, couvre toute dérive USB/HDAudio).
 const MAX_RATE_DELTA: f64 = 0.0015;
 /// Constante de temps de la moyenne mobile lissant la dent de scie des paquets WASAPI.
@@ -19,9 +20,9 @@ const DRIFT_EMA_TAU_SEC: f64 = 0.5;
 const DRIFT_KP: f64 = 0.10;
 const DRIFT_KI: f64 = 0.0025;
 /// Durée du fondu d'entrée après resynchronisation / reprise : 5 ms.
-const FADE_IN_FRAMES: u32 = 240;
-/// Durée du fondu de sortie anti-clic en cas d'underrun : ~1,3 ms.
-const FADE_OUT_FRAMES: usize = 64;
+const FADE_IN_SEC: f64 = 0.005;
+/// Durée du fondu de sortie anti-clic en cas d'underrun : ~1,33 ms.
+const FADE_OUT_SEC: f64 = 0.00133;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BufferPhase {
@@ -38,6 +39,16 @@ fn catmull_rom(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
     ((a * t + b) * t + c) * t + y1
 }
 
+#[inline]
+fn sinc_sample(x: f64) -> f64 {
+    if x.abs() < 1e-8 {
+        1.0
+    } else {
+        let px = std::f64::consts::PI * x;
+        px.sin() / px
+    }
+}
+
 struct Ring {
     data: Box<[[f32; 2]]>,
     cap: usize,
@@ -48,6 +59,7 @@ struct Ring {
 
 pub struct Hub {
     ring: Mutex<Ring>,
+    sample_rate: AtomicU32,
     generation: AtomicU64,
     write_frame: AtomicU64,
     base_frame: AtomicU64,
@@ -69,10 +81,15 @@ impl Hub {
                 write: 0,
                 generation: 1,
             }),
+            sample_rate: AtomicU32::new(SAMPLE_RATE),
             generation: AtomicU64::new(1),
             write_frame: AtomicU64::new(0),
             base_frame: AtomicU64::new(0),
         }
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate.load(Ordering::Acquire).max(1)
     }
 
     /// Vide le tampon et démarre une nouvelle génération de flux.
@@ -90,6 +107,16 @@ impl Hub {
         self.write_frame.store(0, Ordering::Release);
         self.base_frame.store(0, Ordering::Release);
         gen
+    }
+
+    /// Définit la fréquence native de la source et réinitialise le tampon si nécessaire.
+    pub fn reset_with_rate(&self, sample_rate: u32) -> u64 {
+        let sr = sample_rate.max(1);
+        if self.sample_rate() == sr && self.write_frame() == 0 {
+            return self.generation();
+        }
+        self.sample_rate.store(sr, Ordering::Release);
+        self.reset()
     }
 
     pub fn generation(&self) -> u64 {
@@ -130,14 +157,39 @@ impl Hub {
         self.base_frame.store(base, Ordering::Release);
     }
 
-    /// Lit des frames live avec pré-buffering, interpolation cubique et
-    /// compensation PI de dérive d'horloge.
-    /// `out` est entièrement rempli (silence tant que la marge cible n'est pas atteinte).
-    /// Retourne le nombre de frames valides écrites.
+    /// Lit des frames live à la même fréquence que le `Hub` (API héritée / tests).
     pub fn read_live_frames(
         &self,
         state: &mut ReadState,
         target_lag: usize,
+        out: &mut [[f32; 2]],
+    ) -> usize {
+        let hub_sr = self.sample_rate();
+        let target_lag_ms = target_lag as f64 * 1000.0 / hub_sr as f64;
+        self.read_live_frames_inner(state, target_lag, target_lag_ms, hub_sr, out)
+    }
+
+    /// Lit des frames live en convertissant vers `out_sample_rate` (passthrough
+    /// exact au même taux, Catmull-Rom en upsampling, sinc fenêtré Hann en
+    /// downsampling anti-aliasing).
+    pub fn read_live_frames_at_rate(
+        &self,
+        state: &mut ReadState,
+        target_lag_ms: f64,
+        out_sample_rate: u32,
+        out: &mut [[f32; 2]],
+    ) -> usize {
+        let hub_sr = self.sample_rate() as f64;
+        let target_lag_hub = ((target_lag_ms * hub_sr / 1000.0).round() as usize).max(16);
+        self.read_live_frames_inner(state, target_lag_hub, target_lag_ms, out_sample_rate, out)
+    }
+
+    fn read_live_frames_inner(
+        &self,
+        state: &mut ReadState,
+        target_lag_hub: usize,
+        _target_lag_ms: f64,
+        out_sample_rate: u32,
         out: &mut [[f32; 2]],
     ) -> usize {
         out.fill([0.0; 2]);
@@ -145,15 +197,30 @@ impl Hub {
             return 0;
         }
         let ring = self.ring.lock();
-        let target = target_lag as f64;
-        let prebuffer_need = target_lag.max(out.len() + 4);
+        let hub_sr = self.sample_rate() as f64;
+        let out_sr = out_sample_rate.max(1) as f64;
+        let base_ratio = hub_sr / out_sr;
+        let target = target_lag_hub as f64;
+        let resync_excess = RESYNC_EXCESS_SEC * hub_sr;
+        let fade_in_frames = (FADE_IN_SEC * out_sr).round().max(16.0) as u32;
+        let fade_out_frames = (FADE_OUT_SEC * out_sr).round().max(16.0) as usize;
+        let use_sinc = base_ratio > 1.02;
+        let lookahead_end = if use_sinc {
+            (2.0 * base_ratio).ceil().min(16.0) + 1.0
+        } else {
+            2.0
+        };
+        let needed_for_block = (out.len() as f64 * base_ratio).ceil() as usize
+            + lookahead_end.ceil() as usize
+            + 4;
+        let prebuffer_need = target_lag_hub.max(needed_for_block);
 
         if !state.initialized || state.generation != ring.generation {
             state.initialized = true;
             state.generation = ring.generation;
             state.phase = BufferPhase::Prebuffering;
             state.prebuffer_start_write = 0;
-            state.rate = 1.0;
+            state.rate = base_ratio;
             state.drift_ema = 0.0;
             state.drift_integral = 0.0;
             state.fade_in = 0;
@@ -169,13 +236,18 @@ impl Hub {
                 return 0;
             }
             let start_lag = (prebuffer_need as f64).min(buffered as f64);
-            state.pos_f = (ring.write as f64 - start_lag).max(ring.base as f64 + 1.0);
+            let min_pos = if use_sinc {
+                ring.base as f64 + (2.0 * base_ratio).ceil().min(16.0)
+            } else {
+                ring.base as f64 + 1.0
+            };
+            state.pos_f = (ring.write as f64 - start_lag).max(min_pos);
             state.phase = BufferPhase::Streaming;
-            state.rate = 1.0;
+            state.rate = base_ratio;
             state.drift_ema = 0.0;
             state.drift_integral = 0.0;
             state.fade_in = if state.has_streamed {
-                FADE_IN_FRAMES
+                fade_in_frames
             } else {
                 0
             };
@@ -184,31 +256,31 @@ impl Hub {
 
         // Débordement ou sortie de veille : resynchronisation douce avec fondu d'entrée.
         if state.pos_f < (ring.base as f64 + 1.0)
-            || (ring.write as f64 - state.pos_f) > target + RESYNC_EXCESS_FRAMES
+            || (ring.write as f64 - state.pos_f) > target + resync_excess
         {
             state.pos_f = (ring.write as f64 - target).max(ring.base as f64 + 1.0);
-            state.fade_in = FADE_IN_FRAMES;
+            state.fade_in = fade_in_frames;
             state.drift_ema = 0.0;
             state.drift_integral = 0.0;
-            state.rate = 1.0;
+            state.rate = base_ratio;
         }
 
         let avail = ring.write as f64 - state.pos_f;
-        if avail <= 3.0 {
+        if avail <= lookahead_end + 1.0 {
             state.phase = BufferPhase::Prebuffering;
             state.prebuffer_start_write = ring.write;
             state.drift_ema = 0.0;
             state.drift_integral = 0.0;
-            state.rate = 1.0;
+            state.rate = base_ratio;
             return 0;
         }
 
-        // Contrôleur PI de dérive d'horloge (invariant à la taille de bloc).
-        let dt = out.len() as f64 / SAMPLE_RATE as f64;
+        // Contrôleur PI de dérive d'horloge (invariant à la taille de bloc et au taux).
+        let dt = out.len() as f64 / out_sr;
         let err = avail - target;
         let ema_alpha = (dt / DRIFT_EMA_TAU_SEC).clamp(0.005, 0.25);
         state.drift_ema += (err - state.drift_ema) * ema_alpha;
-        let err_sec = state.drift_ema / SAMPLE_RATE as f64;
+        let err_sec = state.drift_ema / hub_sr;
         state.drift_integral =
             (state.drift_integral + err_sec * DRIFT_KI * dt).clamp(-MAX_RATE_DELTA, MAX_RATE_DELTA);
         let raw_delta =
@@ -218,12 +290,23 @@ impl Hub {
         } else {
             raw_delta
         };
-        state.rate = 1.0 + delta;
+        state.rate = base_ratio * (1.0 + delta);
 
         let cap = ring.cap as u64;
         let base = ring.base;
         let last_valid = ring.write.saturating_sub(1);
-        let max_pos = (ring.write as f64) - 2.0;
+        let max_pos = (ring.write as f64) - lookahead_end;
+        let sinc_radius = if state.rate > 1.02 {
+            (2.0 * state.rate).ceil().min(16.0) as i64
+        } else {
+            0
+        };
+        let sinc_fc = if sinc_radius > 0 {
+            0.45 / state.rate
+        } else {
+            0.0
+        };
+        let sinc_r_f = sinc_radius as f64;
         let mut copied = 0usize;
 
         for dst in out.iter_mut() {
@@ -231,21 +314,46 @@ impl Hub {
                 break;
             }
             let idx = state.pos_f.floor() as u64;
-            let frac = (state.pos_f - idx as f64) as f32;
-            let s1 = ring.data[(idx % cap) as usize];
-            let mut sample = if frac < 1e-5 {
-                s1
+            let frac = state.pos_f - idx as f64;
+            let mut sample = if sinc_radius > 0 {
+                let mut acc_l = 0.0f64;
+                let mut acc_r = 0.0f64;
+                let mut wsum = 0.0f64;
+                for k in -sinc_radius..=sinc_radius {
+                    let s_pos = (idx as i64 + k)
+                        .max(base as i64)
+                        .min(last_valid as i64) as u64;
+                    let dist = k as f64 - frac;
+                    let u = dist / (sinc_r_f + 1.0);
+                    let w = 0.5 * (1.0 + (std::f64::consts::PI * u).cos());
+                    let h = w * sinc_sample(2.0 * sinc_fc * dist);
+                    let f = ring.data[(s_pos % cap) as usize];
+                    acc_l += f[0] as f64 * h;
+                    acc_r += f[1] as f64 * h;
+                    wsum += h;
+                }
+                if wsum.abs() > 1e-12 {
+                    [(acc_l / wsum) as f32, (acc_r / wsum) as f32]
+                } else {
+                    ring.data[(idx % cap) as usize]
+                }
             } else {
-                let s0 = ring.data[(idx.saturating_sub(1).max(base) % cap) as usize];
-                let s2 = ring.data[((idx + 1).min(last_valid) % cap) as usize];
-                let s3 = ring.data[((idx + 2).min(last_valid) % cap) as usize];
-                [
-                    catmull_rom(s0[0], s1[0], s2[0], s3[0], frac),
-                    catmull_rom(s0[1], s1[1], s2[1], s3[1], frac),
-                ]
+                let s1 = ring.data[(idx % cap) as usize];
+                if frac < 1e-5 {
+                    s1
+                } else {
+                    let s0 = ring.data[(idx.saturating_sub(1).max(base) % cap) as usize];
+                    let s2 = ring.data[((idx + 1).min(last_valid) % cap) as usize];
+                    let s3 = ring.data[((idx + 2).min(last_valid) % cap) as usize];
+                    let t = frac as f32;
+                    [
+                        catmull_rom(s0[0], s1[0], s2[0], s3[0], t),
+                        catmull_rom(s0[1], s1[1], s2[1], s3[1], t),
+                    ]
+                }
             };
             if state.fade_in > 0 {
-                let g = 1.0 - (state.fade_in as f32 / FADE_IN_FRAMES as f32);
+                let g = 1.0 - (state.fade_in as f32 / fade_in_frames as f32);
                 sample[0] *= g;
                 sample[1] *= g;
                 state.fade_in -= 1;
@@ -258,7 +366,7 @@ impl Hub {
         // Récupération propre en cas d'underrun en milieu de bloc :
         // fondu de sortie anti-clic puis reconstruction complète de la marge cible.
         if copied < out.len() {
-            let fade_len = copied.min(FADE_OUT_FRAMES);
+            let fade_len = copied.min(fade_out_frames);
             let start = copied - fade_len;
             for i in 0..fade_len {
                 let g = 1.0 - (i as f32 + 1.0) / fade_len as f32;
@@ -269,7 +377,7 @@ impl Hub {
             state.prebuffer_start_write = ring.write;
             state.drift_ema = 0.0;
             state.drift_integral = 0.0;
-            state.rate = 1.0;
+            state.rate = base_ratio;
         }
         copied
     }
@@ -431,5 +539,110 @@ mod tests {
         let n3 = hub.read_live_frames(&mut state, target_lag, &mut out);
         assert_eq!(n3, 256);
         assert!(out[0][0].abs() < 0.05, "fondu d'entrée attendu après reprise");
+    }
+
+    #[test]
+    fn downsamples_192khz_to_48khz_with_unity_gain() {
+        let hub = Hub::new();
+        hub.reset_with_rate(192_000);
+        let sine_chunk = |hz: f32, start: usize, frames: usize| -> Vec<[f32; 2]> {
+            (0..frames)
+                .map(|i| {
+                    let v = (2.0 * std::f32::consts::PI * hz * (start + i) as f32 / 192_000.0).sin();
+                    [v, v]
+                })
+                .collect()
+        };
+
+        // 1) Signal audible (1 kHz) : gain unitaire préservé en flux continu.
+        let mut cursor = 0usize;
+        hub.write_frames(&sine_chunk(1_000.0, cursor, 5_760));
+        cursor += 5_760;
+        let mut st = ReadState::default();
+        let mut out = vec![[0.0f32; 2]; 480];
+        let mut sum_sq = 0.0f64;
+        let mut count = 0usize;
+        for _ in 0..8 {
+            hub.write_frames(&sine_chunk(1_000.0, cursor, 1_920));
+            cursor += 1_920;
+            let n = hub.read_live_frames_at_rate(&mut st, 30.0, 48_000, &mut out);
+            assert_eq!(n, 480);
+            for f in &out {
+                sum_sq += (f[0] as f64) * (f[0] as f64);
+                count += 1;
+            }
+        }
+        let rms = (sum_sq / count as f64).sqrt() as f32;
+        assert!(
+            (rms - std::f32::consts::FRAC_1_SQRT_2).abs() < 0.05,
+            "rms 1 kHz={rms}"
+        );
+
+        // 2) Ultrasons (40 kHz > Nyquist 24 kHz) : fortement atténués par le sinc Hann.
+        hub.reset_with_rate(192_000);
+        let mut cursor2 = 0usize;
+        hub.write_frames(&sine_chunk(40_000.0, cursor2, 5_760));
+        cursor2 += 5_760;
+        let mut st2 = ReadState::default();
+        let mut max_alias = 0.0f32;
+        for _ in 0..8 {
+            hub.write_frames(&sine_chunk(40_000.0, cursor2, 1_920));
+            cursor2 += 1_920;
+            let n = hub.read_live_frames_at_rate(&mut st2, 30.0, 48_000, &mut out);
+            assert_eq!(n, 480);
+            for f in &out {
+                max_alias = max_alias.max(f[0].abs());
+            }
+        }
+        assert!(max_alias < 0.20, "aliasing 40 kHz trop fort : {max_alias}");
+    }
+
+    #[test]
+    fn upsamples_48khz_to_192khz_smoothly() {
+        let hub = Hub::new();
+        hub.reset_with_rate(48_000);
+        let sine_chunk = |start: usize, frames: usize| -> Vec<[f32; 2]> {
+            (0..frames)
+                .map(|i| {
+                    let v =
+                        (2.0 * std::f32::consts::PI * 1_000.0 * (start + i) as f32 / 48_000.0)
+                            .sin();
+                    [v, v]
+                })
+                .collect()
+        };
+        let mut cursor = 0usize;
+        hub.write_frames(&sine_chunk(cursor, 1_440));
+        cursor += 1_440;
+
+        let mut st = ReadState::default();
+        let mut out = vec![[0.0f32; 2]; 1_920];
+        let mut sum_sq = 0.0f64;
+        let mut count = 0usize;
+        let mut crossings = 0usize;
+        let mut prev = 0.0f32;
+        for b in 0..10 {
+            hub.write_frames(&sine_chunk(cursor, 480));
+            cursor += 480;
+            let n = hub.read_live_frames_at_rate(&mut st, 30.0, 192_000, &mut out);
+            assert_eq!(n, 1_920);
+            for &f in &out {
+                if b > 0 || count > 0 {
+                    if prev <= 0.0 && f[0] > 0.0 {
+                        crossings += 1;
+                    }
+                }
+                prev = f[0];
+                sum_sq += (f[0] as f64) * (f[0] as f64);
+                count += 1;
+            }
+        }
+        let rms = (sum_sq / count as f64).sqrt() as f32;
+        assert!(
+            (rms - std::f32::consts::FRAC_1_SQRT_2).abs() < 0.03,
+            "rms={rms}"
+        );
+        // 19 200 frames à 192 kHz = 0,1 s → ~100 périodes à 1 kHz.
+        assert!((crossings as i32 - 100).abs() <= 2, "crossings={crossings}");
     }
 }
