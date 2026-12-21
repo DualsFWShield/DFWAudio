@@ -439,6 +439,22 @@ impl Settings {
     }
 }
 
+/// Détermine quel profil charger automatiquement au démarrage lorsque `outputs` est vide :
+/// 1. `active_profile` s'il correspond à un profil existant ;
+/// 2. l'unique profil enregistré si `profiles.len() == 1` ;
+/// 3. sinon `None`.
+pub fn pick_startup_profile(active: Option<&str>, profiles: &[Profile]) -> Option<String> {
+    if let Some(name) = active {
+        if profiles.iter().any(|p| p.name == name) {
+            return Some(name.to_string());
+        }
+    }
+    if profiles.len() == 1 {
+        return Some(profiles[0].name.clone());
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -536,5 +552,101 @@ mod tests {
         assert!(!ctl.limiter());
         assert_eq!(ctl.lpf_hz(), 20.0);
         assert_eq!(ctl.lpf_slope(), FilterSlope::Db24);
+    }
+
+    #[test]
+    fn pick_startup_profile_handles_single_and_active() {
+        let mk_prof = |name: &str| Profile {
+            name: name.into(),
+            latency: LatencyMode::Low,
+            stream_mode: StreamMode::Shared,
+            outputs: Vec::new(),
+            routes: Vec::new(),
+        };
+        let single = vec![mk_prof("NOAH")];
+        assert_eq!(
+            pick_startup_profile(None, &single),
+            Some("NOAH".to_string())
+        );
+        assert_eq!(
+            pick_startup_profile(Some("INCONNU"), &single),
+            Some("NOAH".to_string())
+        );
+
+        let multi = vec![mk_prof("Jeux"), mk_prof("Musique")];
+        assert_eq!(
+            pick_startup_profile(Some("Musique"), &multi),
+            Some("Musique".to_string())
+        );
+        assert_eq!(pick_startup_profile(None, &multi), None);
+        assert_eq!(pick_startup_profile(Some("Absent"), &multi), None);
+        assert_eq!(pick_startup_profile(None, &[]), None);
+    }
+
+    #[test]
+    fn settings_disk_round_trip_preserves_outputs_routes_and_profiles() {
+        let dir = std::env::temp_dir().join(format!("dfw-settings-rt-{}", std::process::id()));
+        let path = dir.join("settings.json");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut bands = default_eq_bands();
+        bands[0].gain_db = 4.5;
+        let out = OutputEntry {
+            device_id: "out-1".into(),
+            settings: OutputSettings {
+                alias: Some("Caisson".into()),
+                gain: 0.8,
+                balance: -0.2,
+                mono: true,
+                limiter: true,
+                mute: false,
+                eq_enabled: true,
+                bands: Some(bands),
+                hpf_enabled: true,
+                hpf_hz: 60.0,
+                hpf_slope: FilterSlope::Db24,
+                lpf_enabled: true,
+                lpf_hz: 110.0,
+                lpf_slope: FilterSlope::Db24,
+                invert: false,
+                delay_ms: 8.0,
+                ..OutputSettings::default()
+            },
+        };
+        let route = RouteSettings {
+            id: "app:spotify.exe".into(),
+            target: CaptureTarget::App {
+                exe_name: "spotify.exe".into(),
+                display_name: "Spotify".into(),
+            },
+            enabled: true,
+            route_to_all: false,
+            outputs: vec!["out-1".into()],
+            gain_db: -2.0,
+            mute: false,
+        };
+        let profile = Profile {
+            name: "Soir".into(),
+            latency: LatencyMode::Balanced,
+            stream_mode: StreamMode::Shared,
+            outputs: vec![out.clone()],
+            routes: vec![route.clone()],
+        };
+        let s = Settings {
+            latency: LatencyMode::Balanced,
+            stream_mode: StreamMode::Shared,
+            outputs: vec![out],
+            routes: vec![route],
+            profiles: vec![profile],
+            active_profile: Some("Soir".into()),
+            master_volume: 0.65,
+            ..Settings::default()
+        };
+        s.save_to(&path).expect("save_to OK");
+        let loaded = Settings::load_from(&path)
+            .expect("load_from OK")
+            .expect("Some");
+        assert_eq!(loaded, s);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

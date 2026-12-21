@@ -19,7 +19,9 @@ use crate::filter::{
     LPF_MIN_HZ,
 };
 use crate::logger;
-use crate::settings::{OutputEntry, OutputSettings, Profile, RouteSettings, Settings};
+use crate::settings::{
+    pick_startup_profile, OutputEntry, OutputSettings, Profile, RouteSettings, Settings,
+};
 use crate::tray::{Tray, TrayAction, TrayState};
 use crate::updater::{self, UpdateStatus};
 use crossbeam_channel::{unbounded, Receiver, Sender};
@@ -414,17 +416,17 @@ impl App {
             crate::tray::minimize_window(self.main_hwnd);
         }
 
-        // Sauvegarde en mémoire de la géométrie quand visible.
+        // Sauvegarde en mémoire de la géométrie (arrondie au pixel) quand visible.
         if !self.hidden {
             ctx.input(|i| {
                 if let Some(r) = i.viewport().inner_rect {
                     if r.width() >= 640.0 && r.height() >= 420.0 {
-                        self.window_size = Some([r.width(), r.height()]);
+                        self.window_size = Some([r.width().round(), r.height().round()]);
                     }
                 }
                 if let Some(r) = i.viewport().outer_rect {
                     if r.min.x > -3000.0 && r.min.y > -3000.0 {
-                        self.window_pos = Some([r.min.x, r.min.y]);
+                        self.window_pos = Some([r.min.x.round(), r.min.y.round()]);
                     }
                 }
             });
@@ -658,6 +660,16 @@ impl App {
             self.set_error(format!(
                 "{unavailable} sortie{plural} introuvable{plural} au démarrage : reconnexion automatique dès rebranchement."
             ));
+        }
+
+        // Si aucune sortie n'était enregistrée dans `settings.json`, charge
+        // automatiquement le profil actif ou l'unique profil existant.
+        if self.order.is_empty() && self.failed.is_empty() {
+            if let Some(name) =
+                pick_startup_profile(self.active_profile.as_deref(), &self.profiles)
+            {
+                self.apply_profile_by_name(&name);
+            }
         }
 
         if self.auto_isolate {
@@ -1085,6 +1097,7 @@ impl App {
                         ui.add_space(4.0);
                         let mut load_prof: Option<String> = None;
                         let mut do_save = false;
+                        let mut do_update_active = false;
                         let mut do_del: Option<String> = None;
                         let mut do_export = false;
                         let mut do_import = false;
@@ -1092,10 +1105,14 @@ impl App {
                             .active_profile
                             .clone()
                             .unwrap_or_else(|| "Profils".into());
+                        let active_name_opt = self.active_profile.clone();
                         egui::ComboBox::from_id_salt("profiles_menu")
                             .width(126.0)
+                            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                             .selected_text(RichText::new(prof_label).size(12.0))
                             .show_ui(ui, |ui| {
+                                ui.set_min_width(220.0);
+                                let mut close_popup = false;
                                 if self.profiles.is_empty() {
                                     ui.label(RichText::new("Aucun profil").size(11.0).color(DIM));
                                 } else {
@@ -1104,6 +1121,7 @@ impl App {
                                         ui.horizontal(|ui| {
                                             if ui.selectable_label(active, &p.name).clicked() {
                                                 load_prof = Some(p.name.clone());
+                                                close_popup = true;
                                             }
                                             if ui.small_button("×").on_hover_text("Supprimer").clicked() {
                                                 do_del = Some(p.name.clone());
@@ -1111,30 +1129,52 @@ impl App {
                                         });
                                     }
                                 }
+                                if let Some(active_name) = &active_name_opt {
+                                    ui.add_space(2.0);
+                                    if ui.button(format!("Mettre à jour « {active_name} »")).clicked() {
+                                        do_update_active = true;
+                                        close_popup = true;
+                                    }
+                                }
                                 ui.separator();
                                 ui.label(RichText::new("Enregistrer l'état actuel :").size(10.5).color(DIM));
                                 ui.horizontal(|ui| {
-                                    ui.add(
+                                    let edit = ui.add(
                                         egui::TextEdit::singleline(&mut self.new_profile_name)
-                                            .desired_width(110.0)
+                                            .desired_width(140.0)
                                             .hint_text("Nom du profil"),
                                     );
-                                    if ui.small_button("Sauver").clicked() {
-                                        do_save = true;
+                                    let pressed_enter =
+                                        edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                    if pressed_enter || ui.small_button("Sauver").clicked() {
+                                        if !self.new_profile_name.trim().is_empty() {
+                                            do_save = true;
+                                            close_popup = true;
+                                        }
                                     }
                                 });
                                 ui.separator();
                                 ui.horizontal(|ui| {
                                     if ui.small_button("Exporter…").clicked() {
                                         do_export = true;
+                                        close_popup = true;
                                     }
                                     if ui.small_button("Importer…").clicked() {
                                         do_import = true;
+                                        close_popup = true;
                                     }
                                 });
+                                if close_popup {
+                                    ui.memory_mut(|m| m.close_popup());
+                                }
                             });
                         if let Some(n) = load_prof {
                             self.apply_profile_by_name(&n);
+                        }
+                        if do_update_active {
+                            if let Some(n) = active_name_opt {
+                                self.save_current_as_profile(n);
+                            }
                         }
                         if do_save {
                             let n = self.new_profile_name.clone();
@@ -2458,7 +2498,9 @@ impl eframe::App for App {
         }
         self.poll_background_events();
         if self.hidden {
-            // CPU quasi nul en arrière-plan : aucun repaint périodique demandé.
+            // Sauvegarde si le volume master a bougé (ex. molette fenêtre réduite),
+            // sans demander de repaint périodique (CPU quasi nul).
+            self.autosave_settings();
             return;
         }
         self.poll_foreground_events();
@@ -2472,17 +2514,17 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Ne jamais rappeler `current_settings()` après `engine.shutdown()`,
+        // sinon `outputs` serait vide et écraserait `settings.json`.
+        if !self.shutdown_done {
+            self.save_if_dirty();
+            self.shutdown_done = true;
+        }
         let flag = self.master.sink_force_muted_flag();
         self.isolation.restore(&flag);
         self.hotplug = None;
+        self.engine.shutdown();
         self.tray = None;
-        if self.pending_restore.is_some() {
-            return;
-        }
-        let snap = self.current_settings();
-        if self.last_saved.as_ref() != Some(&snap) {
-            let _ = snap.save();
-        }
     }
 }
 
