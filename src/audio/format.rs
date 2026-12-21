@@ -317,6 +317,12 @@ impl OutputEncoding {
         }
     }
 
+    /// Taille d'une frame stéréo en octets pour cet encodage.
+    pub fn frame_bytes(self) -> usize {
+        let (_, container_bits, _) = self.spec();
+        2 * (container_bits as usize / 8)
+    }
+
     pub fn quality_label(self, sample_rate: u32) -> String {
         format!("{} · {} kHz", self.label(), format_khz(sample_rate))
     }
@@ -538,5 +544,11 @@ mod tests {
         };
         let (l, r) = unsafe { decode_stereo_frame(buf16.as_ptr(), 0, &f16) };
         assert!((l - 0.5).abs() < 1e-3 && (r + 0.5).abs() < 1e-3);
+
+        assert_eq!(OutputEncoding::F32.frame_bytes(), 8);
+        assert_eq!(OutputEncoding::I32.frame_bytes(), 8);
+        assert_eq!(OutputEncoding::I24In32.frame_bytes(), 8);
+        assert_eq!(OutputEncoding::I24Packed.frame_bytes(), 6);
+        assert_eq!(OutputEncoding::I16.frame_bytes(), 4);
     }
 }

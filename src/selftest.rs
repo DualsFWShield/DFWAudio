@@ -278,22 +278,34 @@ pub fn run_selftest() -> i32 {
     {
         let mut engine = Engine::new();
         let _ = engine.set_stream_mode(StreamMode::Exclusive);
-        match engine.start_output(o1.id.clone()) {
-            Ok(ctl) => {
-                ctl.set_test_signal(TestSignal::Sine440);
-                thread::sleep(Duration::from_millis(450));
-                let peak = ctl.peak();
-                let info = ctl.info();
-                log(
+        let mut targets = vec![o1.clone()];
+        if o3.id != o1.id {
+            targets.push(o3.clone());
+        }
+        for dev in targets {
+            match engine.start_output(dev.id.clone()) {
+                Ok(ctl) => {
+                    ctl.set_test_signal(TestSignal::Sine440);
+                    thread::sleep(Duration::from_millis(400));
+                    let peak = ctl.peak();
+                    let info = ctl.info();
+                    let (mode_label, latency_label) = info
+                        .map(|i| (i.mode_label.clone(), i.latency_label()))
+                        .unwrap_or_default();
+                    log(
+                        &mut lines,
+                        format!(
+                            "INFO mode exclusif « {} » ({}) : crête = {:.3} | {}",
+                            dev.name, mode_label, peak, latency_label
+                        ),
+                    );
+                    engine.stop_output(&dev.id);
+                }
+                Err(e) => log(
                     &mut lines,
-                    format!(
-                        "INFO mode exclusif : crête = {:.3} | {}",
-                        peak,
-                        info.map(|i| i.latency_label()).unwrap_or_default()
-                    ),
-                );
+                    format!("INFO mode exclusif indisponible « {} » : {e}", dev.name),
+                ),
             }
-            Err(e) => log(&mut lines, format!("INFO mode exclusif indisponible : {e}")),
         }
         engine.shutdown();
     }

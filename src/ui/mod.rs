@@ -799,7 +799,7 @@ impl App {
                     let dev_info = self.core.device_info(id);
                     let live_info = ctl.info();
                     let quality_line = match (dev_info, &live_info) {
-                        (_, Some(info)) if info.mode_label == "Exclusif" => format!(
+                        (_, Some(info)) if info.mode_label.starts_with("Exclusif") => format!(
                             "{} · {} · {}",
                             info.compact_format_label,
                             info.mode_label,
@@ -1445,7 +1445,7 @@ impl App {
             if let Some(dev) = &dev_snapshot {
                 let show_win_cur = live_info
                     .as_ref()
-                    .map(|i| i.mode_label != "Exclusif")
+                    .map(|i| !i.mode_label.starts_with("Exclusif"))
                     .unwrap_or(true);
                 if show_win_cur {
                     if let Some(cur) = dev.format {

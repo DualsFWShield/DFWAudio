@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::f32::consts::PI;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::Arc;
-use windows::core::Interface;
+use windows::core::{Interface, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::{
     IAudioClient, IAudioClient3, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator,
@@ -31,7 +31,8 @@ use windows::Win32::Media::Audio::{
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
 use windows::Win32::System::Threading::{
     AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, AvSetMmThreadPriority,
-    CreateEventW, WaitForSingleObject, AVRT_PRIORITY_HIGH,
+    CreateEventW, CreateWaitableTimerExW, ResetEvent, SetWaitableTimer, WaitForSingleObject,
+    AVRT_PRIORITY_HIGH, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS,
 };
 
 pub const MAX_DELAY_MS: f32 = 200.0;
@@ -759,7 +760,43 @@ fn boost_audio_thread() -> Option<MmcssGuard> {
     Some(MmcssGuard(handle))
 }
 
+fn create_high_res_timer() -> Option<EventHandle> {
+    let h = unsafe {
+        CreateWaitableTimerExW(
+            None,
+            PCWSTR::null(),
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+            TIMER_ALL_ACCESS.0,
+        )
+    }
+    .or_else(|_| unsafe {
+        CreateWaitableTimerExW(None, PCWSTR::null(), 0, TIMER_ALL_ACCESS.0)
+    })
+    .ok()?;
+    Some(EventHandle(h))
+}
+
+fn wait_high_res(timer: Option<&EventHandle>, wait_us: u64) {
+    if let Some(t) = timer {
+        let due_100ns: i64 = -((wait_us as i64).saturating_mul(10));
+        // lperiod = 0 obligatoire avec CREATE_WAITABLE_TIMER_HIGH_RESOLUTION.
+        if unsafe { SetWaitableTimer(t.0, &due_100ns, 0, None, None, false) }.is_ok() {
+            let _ = unsafe { WaitForSingleObject(t.0, 25) };
+            return;
+        }
+    }
+    std::thread::sleep(std::time::Duration::from_micros(wait_us));
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamDelivery {
+    SharedEvent,
+    ExclusivePush,
+    ExclusiveEvent,
+}
+
 struct StreamSetup {
+    delivery: StreamDelivery,
     encoding: OutputEncoding,
     sample_rate: u32,
     buffer_frames: u32,
@@ -871,6 +908,7 @@ fn init_shared(client: &IAudioClient, latency: LatencyMode) -> Result<StreamSetu
                 target_lag_ms: latency.target_ms() as f32,
             };
             return Ok(StreamSetup {
+                delivery: StreamDelivery::SharedEvent,
                 encoding: OutputEncoding::F32,
                 sample_rate: rate,
                 buffer_frames,
@@ -898,6 +936,65 @@ impl ExclusiveWaveFmt {
 }
 
 const AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED_HR: i32 = 0x8889_0019_u32 as i32;
+
+fn exclusive_push_buffer_candidates(latency: LatencyMode, default_period: i64) -> Vec<i64> {
+    let def_p = default_period.max(10_000);
+    let raw: Vec<i64> = match latency {
+        LatencyMode::Low => vec![
+            def_p.saturating_mul(3).max(300_000),
+            def_p.saturating_mul(4).max(400_000),
+            def_p.saturating_mul(2).max(200_000),
+        ],
+        LatencyMode::Balanced => vec![
+            def_p.saturating_mul(5).max(500_000),
+            def_p.saturating_mul(4).max(400_000),
+            def_p.saturating_mul(6).max(600_000),
+            def_p.saturating_mul(3).max(300_000),
+        ],
+        LatencyMode::Safe => vec![
+            def_p.saturating_mul(8).max(800_000),
+            def_p.saturating_mul(6).max(600_000),
+            def_p.saturating_mul(10).max(1_000_000),
+            def_p.saturating_mul(4).max(400_000),
+        ],
+    };
+    let mut out = Vec::with_capacity(raw.len());
+    for b in raw {
+        if !out.contains(&b) {
+            out.push(b);
+        }
+    }
+    out
+}
+
+fn exclusive_push_wait_us(buffer_frames: u32, sample_rate: u32) -> u64 {
+    let buffer_us = (buffer_frames as u64).saturating_mul(1_000_000) / sample_rate.max(1) as u64;
+    (buffer_us / 5).clamp(3_000, 8_000)
+}
+
+fn exclusive_period_candidates(latency: LatencyMode, default_period: i64, min_period: i64) -> Vec<i64> {
+    let min_p = min_period.max(1);
+    let def_p = default_period.max(min_p);
+    let raw: Vec<i64> = match latency {
+        // Utilise d'abord la période par défaut du pilote (~10 ms, zéro mixeur Windows)
+        // plutôt que min_period (ex. 2,7 ms) qui sature au moindre pic DPC.
+        LatencyMode::Low => vec![def_p, def_p.saturating_mul(2), min_p],
+        LatencyMode::Balanced => vec![def_p.max(100_000), def_p.saturating_mul(2), def_p, min_p],
+        LatencyMode::Safe => vec![
+            def_p.saturating_mul(2).max(200_000),
+            def_p.max(100_000),
+            def_p,
+            min_p,
+        ],
+    };
+    let mut out = Vec::with_capacity(raw.len());
+    for p in raw {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
 
 fn init_exclusive(
     device: &IMMDevice,
@@ -957,114 +1054,200 @@ fn init_exclusive(
         .map_err(|e| format!("période du périphérique inconnue : {e}"))?;
     drop(probe_client);
 
-    let min_period = min_period.max(1);
-    let default_period = default_period.max(min_period);
-    let periods: Vec<i64> = if latency == LatencyMode::Low {
-        let mut v = vec![min_period];
-        if default_period != min_period {
-            v.push(default_period);
-        }
-        v
-    } else if default_period == min_period {
-        vec![default_period]
-    } else {
-        vec![default_period, min_period]
-    };
-    let factors: [i64; 4] = [1, 2, 4, 8];
+    let push_buffers = exclusive_push_buffer_candidates(latency, default_period);
+    let event_periods = exclusive_period_candidates(latency, default_period, min_period);
     let mut last_err = String::new();
 
     for (rate, encoding, wf) in candidates {
-        for &hns_period in &periods {
-            for factor in factors {
-                let Ok(client) = (unsafe { device.Activate::<IAudioClient>(CLSCTX_ALL, None) }) else {
-                    continue;
-                };
-                let hns_buffer = hns_period.saturating_mul(factor);
-                let init = unsafe {
-                    client.Initialize(
-                        AUDCLNT_SHAREMODE_EXCLUSIVE,
-                        AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                        hns_buffer,
-                        hns_period,
-                        wf.as_ptr(),
-                        None,
-                    )
-                };
-                match init {
-                    Ok(()) => {
-                        let buffer_frames = unsafe { client.GetBufferSize() }.map_err(|e| {
-                            format!("taille de tampon exclusif inconnue : {e}")
-                        })?;
-                        let period_frames = ((hns_period as f64 / 10_000_000.0) * rate as f64)
-                            .round()
-                            .max(1.0) as u32;
-                        let info = OutputInfo {
-                            mode_label: "Exclusif".into(),
-                            format_label: encoding.quality_label(rate),
-                            compact_format_label: encoding.compact_label(rate),
+        // Essai 1 : WASAPI Exclusif Push (timer-driven, flags=0, hnsPeriodicity=0).
+        // Tampon circulaire matériel 30–80 ms immunisé contre l'inversion ping-pong DMA.
+        for &hns_buf in &push_buffers {
+            let Ok(client) = (unsafe { device.Activate::<IAudioClient>(CLSCTX_ALL, None) }) else {
+                continue;
+            };
+            let init = unsafe {
+                client.Initialize(
+                    AUDCLNT_SHAREMODE_EXCLUSIVE,
+                    0,
+                    hns_buf,
+                    0,
+                    wf.as_ptr(),
+                    None,
+                )
+            };
+            match init {
+                Ok(()) => {
+                    let buffer_frames = unsafe { client.GetBufferSize() }.map_err(|e| {
+                        format!("taille de tampon exclusif inconnue : {e}")
+                    })?;
+                    let period_frames = ((default_period.max(1) as f64 / 10_000_000.0)
+                        * rate as f64)
+                        .round()
+                        .max(1.0) as u32;
+                    let info = OutputInfo {
+                        mode_label: "Exclusif · push".into(),
+                        format_label: encoding.quality_label(rate),
+                        compact_format_label: encoding.compact_label(rate),
+                        sample_rate: rate,
+                        period_frames,
+                        buffer_frames,
+                        target_lag_ms: latency.target_ms() as f32,
+                    };
+                    return Ok((
+                        client,
+                        StreamSetup {
+                            delivery: StreamDelivery::ExclusivePush,
+                            encoding,
                             sample_rate: rate,
-                            period_frames,
                             buffer_frames,
-                            target_lag_ms: latency.target_ms() as f32,
-                        };
-                        return Ok((
-                            client,
-                            StreamSetup {
-                                encoding,
-                                sample_rate: rate,
-                                buffer_frames,
-                                info,
-                            },
-                        ));
-                    }
-                    Err(e) if e.code().0 == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED_HR => {
-                        // Réalignement obligatoire Windows pour certains DAC USB / HDAudio.
-                        if let Ok(aligned_frames) = unsafe { client.GetBufferSize() } {
-                            let aligned_hns =
-                                ((aligned_frames as f64 * 10_000_000.0 / rate as f64) + 0.5) as i64;
-                            drop(client);
-                            if let Ok(client2) =
-                                unsafe { device.Activate::<IAudioClient>(CLSCTX_ALL, None) }
-                            {
-                                let retry = unsafe {
-                                    client2.Initialize(
-                                        AUDCLNT_SHAREMODE_EXCLUSIVE,
-                                        AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                                        aligned_hns,
-                                        aligned_hns,
-                                        wf.as_ptr(),
-                                        None,
-                                    )
+                            info,
+                        },
+                    ));
+                }
+                Err(e) if e.code().0 == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED_HR => {
+                    if let Ok(aligned_frames) = unsafe { client.GetBufferSize() } {
+                        let aligned_hns =
+                            ((aligned_frames as f64 * 10_000_000.0 / rate as f64) + 0.5) as i64;
+                        drop(client);
+                        if let Ok(client2) =
+                            unsafe { device.Activate::<IAudioClient>(CLSCTX_ALL, None) }
+                        {
+                            let retry = unsafe {
+                                client2.Initialize(
+                                    AUDCLNT_SHAREMODE_EXCLUSIVE,
+                                    0,
+                                    aligned_hns,
+                                    0,
+                                    wf.as_ptr(),
+                                    None,
+                                )
+                            };
+                            if retry.is_ok() {
+                                let buffer_frames = unsafe { client2.GetBufferSize() }
+                                    .unwrap_or(aligned_frames);
+                                let period_frames = ((default_period.max(1) as f64 / 10_000_000.0)
+                                    * rate as f64)
+                                    .round()
+                                    .max(1.0) as u32;
+                                let info = OutputInfo {
+                                    mode_label: "Exclusif · push".into(),
+                                    format_label: encoding.quality_label(rate),
+                                    compact_format_label: encoding.compact_label(rate),
+                                    sample_rate: rate,
+                                    period_frames,
+                                    buffer_frames,
+                                    target_lag_ms: latency.target_ms() as f32,
                                 };
-                                if retry.is_ok() {
-                                    let buffer_frames = unsafe { client2.GetBufferSize() }
-                                        .unwrap_or(aligned_frames);
-                                    let info = OutputInfo {
-                                        mode_label: "Exclusif".into(),
-                                        format_label: encoding.quality_label(rate),
-                                        compact_format_label: encoding.compact_label(rate),
+                                return Ok((
+                                    client2,
+                                    StreamSetup {
+                                        delivery: StreamDelivery::ExclusivePush,
+                                        encoding,
                                         sample_rate: rate,
-                                        period_frames: buffer_frames,
                                         buffer_frames,
-                                        target_lag_ms: latency.target_ms() as f32,
-                                    };
-                                    return Ok((
-                                        client2,
-                                        StreamSetup {
-                                            encoding,
-                                            sample_rate: rate,
-                                            buffer_frames,
-                                            info,
-                                        },
-                                    ));
-                                } else if let Err(e2) = retry {
-                                    last_err = e2.to_string();
-                                }
+                                        info,
+                                    },
+                                ));
+                            } else if let Err(e2) = retry {
+                                last_err = e2.to_string();
                             }
                         }
                     }
-                    Err(e) => last_err = e.to_string(),
                 }
+                Err(e) => last_err = e.to_string(),
+            }
+        }
+
+        // Essai 2 (repli sur le même format) : Exclusif Event-Driven (hnsBufferDuration == hnsPeriodicity).
+        for &hns_period in &event_periods {
+            let Ok(client) = (unsafe { device.Activate::<IAudioClient>(CLSCTX_ALL, None) }) else {
+                continue;
+            };
+            // Contrat WASAPI Exclusif Event-Driven : hnsBufferDuration == hnsPeriodicity.
+            let init = unsafe {
+                client.Initialize(
+                    AUDCLNT_SHAREMODE_EXCLUSIVE,
+                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                    hns_period,
+                    hns_period,
+                    wf.as_ptr(),
+                    None,
+                )
+            };
+            match init {
+                Ok(()) => {
+                    let buffer_frames = unsafe { client.GetBufferSize() }.map_err(|e| {
+                        format!("taille de tampon exclusif inconnue : {e}")
+                    })?;
+                    let info = OutputInfo {
+                        mode_label: "Exclusif · event".into(),
+                        format_label: encoding.quality_label(rate),
+                        compact_format_label: encoding.compact_label(rate),
+                        sample_rate: rate,
+                        // Nombre exact de frames DMA (jamais un arrondi flottant).
+                        period_frames: buffer_frames,
+                        buffer_frames,
+                        target_lag_ms: latency.target_ms() as f32,
+                    };
+                    return Ok((
+                        client,
+                        StreamSetup {
+                            delivery: StreamDelivery::ExclusiveEvent,
+                            encoding,
+                            sample_rate: rate,
+                            buffer_frames,
+                            info,
+                        },
+                    ));
+                }
+                Err(e) if e.code().0 == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED_HR => {
+                    // Réalignement obligatoire Windows pour certains DAC USB / HDAudio.
+                    if let Ok(aligned_frames) = unsafe { client.GetBufferSize() } {
+                        let aligned_hns =
+                            ((aligned_frames as f64 * 10_000_000.0 / rate as f64) + 0.5) as i64;
+                        drop(client);
+                        if let Ok(client2) =
+                            unsafe { device.Activate::<IAudioClient>(CLSCTX_ALL, None) }
+                        {
+                            let retry = unsafe {
+                                client2.Initialize(
+                                    AUDCLNT_SHAREMODE_EXCLUSIVE,
+                                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                    aligned_hns,
+                                    aligned_hns,
+                                    wf.as_ptr(),
+                                    None,
+                                )
+                            };
+                            if retry.is_ok() {
+                                let buffer_frames = unsafe { client2.GetBufferSize() }
+                                    .unwrap_or(aligned_frames);
+                                let info = OutputInfo {
+                                    mode_label: "Exclusif · event".into(),
+                                    format_label: encoding.quality_label(rate),
+                                    compact_format_label: encoding.compact_label(rate),
+                                    sample_rate: rate,
+                                    period_frames: buffer_frames,
+                                    buffer_frames,
+                                    target_lag_ms: latency.target_ms() as f32,
+                                };
+                                return Ok((
+                                    client2,
+                                    StreamSetup {
+                                        delivery: StreamDelivery::ExclusiveEvent,
+                                        encoding,
+                                        sample_rate: rate,
+                                        buffer_frames,
+                                        info,
+                                    },
+                                ));
+                            } else if let Err(e2) = retry {
+                                last_err = e2.to_string();
+                            }
+                        }
+                    }
+                }
+                Err(e) => last_err = e.to_string(),
             }
         }
     }
@@ -1206,42 +1389,18 @@ fn fill_available(
     Ok(written_total)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn fill_fixed(
+fn write_exclusive_silence(
     render: &IAudioRenderClient,
-    ctl: &OutputControl,
-    taps: &TapList,
-    tap_states: &mut HashMap<String, ReadState>,
-    processor: &mut OutputProcessor,
+    frames: u32,
     encoding: OutputEncoding,
-    out_sample_rate: u32,
-    target_lag_ms: f64,
-    scratch_in: &mut [[f32; 2]],
-    scratch_tmp: &mut [[f32; 2]],
-    scratch_out: &mut [[f32; 2]],
-    mut frames: usize,
-) -> Result<usize, String> {
-    let block_cap = scratch_in.len();
-    let mut written_total = 0usize;
-    while frames > 0 {
-        let n = frames.min(block_cap);
-        written_total += write_block(
-            render,
-            ctl,
-            taps,
-            tap_states,
-            processor,
-            encoding,
-            out_sample_rate,
-            target_lag_ms,
-            scratch_in,
-            scratch_tmp,
-            scratch_out,
-            n,
-        )?;
-        frames -= n;
-    }
-    Ok(written_total)
+) -> Result<(), String> {
+    let data = unsafe { render.GetBuffer(frames) }
+        .map_err(|e| format!("GetBuffer (silence exclusif) impossible : {e}"))?;
+    let bytes = frames as usize * encoding.frame_bytes();
+    unsafe { std::ptr::write_bytes(data, 0, bytes) };
+    unsafe { render.ReleaseBuffer(frames, 0) }
+        .map_err(|e| format!("ReleaseBuffer (silence exclusif) impossible : {e}"))?;
+    Ok(())
 }
 
 /// Corps du thread de sortie. Retourne une erreur fatale ou `Ok(())` après un arrêt demandé.
@@ -1285,12 +1444,17 @@ fn run_output_inner(
         StreamMode::Exclusive => init_exclusive(&device, latency)?,
     };
 
-    let event = EventHandle(
-        unsafe { CreateEventW(None, false, false, None) }
-            .map_err(|e| format!("création de l'événement audio impossible : {e}"))?,
-    );
-    unsafe { client.SetEventHandle(event.0) }
-        .map_err(|e| format!("SetEventHandle WASAPI impossible : {e}"))?;
+    let event = if setup.delivery != StreamDelivery::ExclusivePush {
+        let ev = EventHandle(
+            unsafe { CreateEventW(None, false, false, None) }
+                .map_err(|e| format!("création de l'événement audio impossible : {e}"))?,
+        );
+        unsafe { client.SetEventHandle(ev.0) }
+            .map_err(|e| format!("SetEventHandle WASAPI impossible : {e}"))?;
+        Some(ev)
+    } else {
+        None
+    };
     let render: IAudioRenderClient = unsafe { client.GetService() }
         .map_err(|e| format!("service de rendu WASAPI indisponible : {e}"))?;
 
@@ -1304,52 +1468,26 @@ fn run_output_inner(
     let mut scratch_out = vec![[0.0f32; 2]; scratch_len];
 
     let result = (|| -> Result<(), String> {
-        let exclusive = mode == StreamMode::Exclusive;
-        if exclusive {
-            fill_fixed(
-                &render,
-                ctl,
-                taps,
-                &mut tap_states,
-                &mut processor,
-                setup.encoding,
-                setup.sample_rate,
-                target_lag_ms,
-                &mut scratch_in,
-                &mut scratch_tmp,
-                &mut scratch_out,
-                setup.buffer_frames as usize,
-            )?;
-        } else {
-            fill_available(
-                &client,
-                &render,
-                ctl,
-                taps,
-                &mut tap_states,
-                &mut processor,
-                setup.encoding,
-                setup.sample_rate,
-                setup.buffer_frames,
-                target_lag_ms,
-                &mut scratch_in,
-                &mut scratch_tmp,
-                &mut scratch_out,
-            )?;
-        }
-        unsafe { client.Start() }.map_err(|e| format!("démarrage du flux impossible : {e}"))?;
-        if let Some(cb) = wake {
-            cb();
-        }
+        match setup.delivery {
+            StreamDelivery::ExclusivePush => {
+                write_exclusive_silence(&render, setup.buffer_frames, setup.encoding)?;
+                unsafe { client.Start() }
+                    .map_err(|e| format!("démarrage du flux impossible : {e}"))?;
+                if let Some(cb) = wake {
+                    cb();
+                }
 
-        while !stop.load(Ordering::Acquire) {
-            let wait = unsafe { WaitForSingleObject(event.0, 25) };
-            if stop.load(Ordering::Acquire) {
-                break;
-            }
-            if exclusive {
-                if wait == WAIT_OBJECT_0 {
-                    fill_fixed(
+                let timer = create_high_res_timer();
+                let wait_us = exclusive_push_wait_us(setup.buffer_frames, setup.sample_rate);
+                let mut idle_ticks = 0u32;
+
+                while !stop.load(Ordering::Acquire) {
+                    wait_high_res(timer.as_ref(), wait_us);
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let written = fill_available(
+                        &client,
                         &render,
                         ctl,
                         taps,
@@ -1357,14 +1495,107 @@ fn run_output_inner(
                         &mut processor,
                         setup.encoding,
                         setup.sample_rate,
+                        setup.buffer_frames,
                         target_lag_ms,
                         &mut scratch_in,
                         &mut scratch_tmp,
                         &mut scratch_out,
-                        setup.info.period_frames as usize,
                     )?;
+                    if written == 0 {
+                        idle_ticks = idle_ticks.saturating_add(1);
+                        if (idle_ticks as u64).saturating_mul(wait_us) > 600_000 {
+                            return Err(
+                                "flux exclusif push figé (tampon matériel immobile)".into(),
+                            );
+                        }
+                    } else {
+                        idle_ticks = 0;
+                    }
                 }
-            } else {
+            }
+            StreamDelivery::ExclusiveEvent => {
+                let ev = event.as_ref().expect("event requis en mode exclusif event");
+                write_exclusive_silence(&render, setup.buffer_frames, setup.encoding)?;
+                unsafe { client.Start() }
+                    .map_err(|e| format!("démarrage du flux impossible : {e}"))?;
+                if let Some(cb) = wake {
+                    cb();
+                }
+
+                let period_dur = std::time::Duration::from_secs_f64(
+                    setup.buffer_frames as f64 / setup.sample_rate.max(1) as f64,
+                );
+                let stall_threshold = (period_dur * 2 + std::time::Duration::from_millis(5))
+                    .max(std::time::Duration::from_millis(22));
+                let mut last_wake = std::time::Instant::now();
+                let mut consecutive_timeouts = 0u32;
+
+                while !stop.load(Ordering::Acquire) {
+                    let wait = unsafe { WaitForSingleObject(ev.0, 25) };
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if wait == WAIT_OBJECT_0 {
+                        consecutive_timeouts = 0;
+                        let now = std::time::Instant::now();
+                        let gap = now.saturating_duration_since(last_wake);
+                        last_wake = now;
+                        if gap > stall_threshold {
+                            crate::logger::warn(format!(
+                                "Délai DMA exclusif dépassé ({} ms) : réinitialisation propre du tampon.",
+                                gap.as_millis()
+                            ));
+                            let _ = unsafe { client.Stop() };
+                            let _ = unsafe { client.Reset() };
+                            let _ = unsafe { ResetEvent(ev.0) };
+                            write_exclusive_silence(&render, setup.buffer_frames, setup.encoding)?;
+                            unsafe { client.Start() }.map_err(|e| {
+                                format!("redémarrage du flux exclusif impossible : {e}")
+                            })?;
+                            last_wake = std::time::Instant::now();
+                            continue;
+                        }
+                        let write_started = std::time::Instant::now();
+                        // Toujours 1 seul GetBuffer/ReleaseBuffer de exactement buffer_frames.
+                        write_block(
+                            &render,
+                            ctl,
+                            taps,
+                            &mut tap_states,
+                            &mut processor,
+                            setup.encoding,
+                            setup.sample_rate,
+                            target_lag_ms,
+                            &mut scratch_in,
+                            &mut scratch_tmp,
+                            &mut scratch_out,
+                            setup.buffer_frames as usize,
+                        )?;
+                        let write_elapsed = write_started.elapsed();
+                        if write_elapsed > period_dur {
+                            crate::logger::warn(format!(
+                                "Écriture DMA exclusive préemptée ({} ms) : réinitialisation propre du tampon.",
+                                write_elapsed.as_millis()
+                            ));
+                            let _ = unsafe { client.Stop() };
+                            let _ = unsafe { client.Reset() };
+                            let _ = unsafe { ResetEvent(ev.0) };
+                            write_exclusive_silence(&render, setup.buffer_frames, setup.encoding)?;
+                            unsafe { client.Start() }.map_err(|e| {
+                                format!("redémarrage du flux exclusif impossible : {e}")
+                            })?;
+                            last_wake = std::time::Instant::now();
+                        }
+                    } else {
+                        consecutive_timeouts += 1;
+                        if consecutive_timeouts >= 20 {
+                            return Err("flux exclusif figé (aucun signal DMA)".into());
+                        }
+                    }
+                }
+            }
+            StreamDelivery::SharedEvent => {
+                let ev = event.as_ref().expect("event requis en mode partagé");
                 fill_available(
                     &client,
                     &render,
@@ -1380,6 +1611,33 @@ fn run_output_inner(
                     &mut scratch_tmp,
                     &mut scratch_out,
                 )?;
+                unsafe { client.Start() }
+                    .map_err(|e| format!("démarrage du flux impossible : {e}"))?;
+                if let Some(cb) = wake {
+                    cb();
+                }
+
+                while !stop.load(Ordering::Acquire) {
+                    let _ = unsafe { WaitForSingleObject(ev.0, 25) };
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    fill_available(
+                        &client,
+                        &render,
+                        ctl,
+                        taps,
+                        &mut tap_states,
+                        &mut processor,
+                        setup.encoding,
+                        setup.sample_rate,
+                        setup.buffer_frames,
+                        target_lag_ms,
+                        &mut scratch_in,
+                        &mut scratch_tmp,
+                        &mut scratch_out,
+                    )?;
+                }
             }
         }
         Ok(())
@@ -1574,5 +1832,42 @@ mod tests {
         let peak = proc.process_block(&ctl, &mut input, &mut out);
         // Un sinus 440 Hz (amplitude 0.18) après LPF 80 Hz LR4 à 192 kHz doit être très atténué.
         assert!(peak.is_finite() && peak < 0.01, "peak={peak}");
+    }
+
+    #[test]
+    fn exclusive_periods_prefer_stable_default_and_dedup() {
+        let low = exclusive_period_candidates(LatencyMode::Low, 100_000, 26_667);
+        assert_eq!(low, vec![100_000, 200_000, 26_667]);
+
+        let bal = exclusive_period_candidates(LatencyMode::Balanced, 100_000, 26_667);
+        assert_eq!(bal, vec![100_000, 200_000, 26_667]);
+
+        let safe = exclusive_period_candidates(LatencyMode::Safe, 100_000, 26_667);
+        assert_eq!(safe, vec![200_000, 100_000, 26_667]);
+
+        let equal = exclusive_period_candidates(LatencyMode::Low, 100_000, 100_000);
+        assert_eq!(equal, vec![100_000, 200_000]);
+    }
+
+    #[test]
+    fn exclusive_push_buffers_scale_with_latency_and_dedup() {
+        let low = exclusive_push_buffer_candidates(LatencyMode::Low, 100_000);
+        assert_eq!(low, vec![300_000, 400_000, 200_000]);
+
+        let bal = exclusive_push_buffer_candidates(LatencyMode::Balanced, 100_000);
+        assert_eq!(bal, vec![500_000, 400_000, 600_000, 300_000]);
+
+        let safe = exclusive_push_buffer_candidates(LatencyMode::Safe, 100_000);
+        assert_eq!(safe, vec![800_000, 600_000, 1_000_000, 400_000]);
+    }
+
+    #[test]
+    fn exclusive_push_wait_stays_within_safe_bounds() {
+        assert_eq!(exclusive_push_wait_us(480, 48_000), 3_000);
+        assert_eq!(exclusive_push_wait_us(1_440, 48_000), 6_000);
+        assert_eq!(exclusive_push_wait_us(3_840, 48_000), 8_000);
+        assert_eq!(exclusive_push_wait_us(1_920, 192_000), 3_000);
+        assert_eq!(exclusive_push_wait_us(5_760, 192_000), 6_000);
+        assert_eq!(exclusive_push_wait_us(15_360, 192_000), 8_000);
     }
 }
