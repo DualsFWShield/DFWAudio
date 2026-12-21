@@ -21,6 +21,7 @@ use windows::Win32::Media::Audio::{
 use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL, STGM_READ};
 use windows::Win32::System::Variant::VT_BLOB;
+use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Flow {
@@ -261,9 +262,16 @@ fn device_id(device: &IMMDevice) -> Option<String> {
     Some(pwstr_to_string(pw))
 }
 
-fn read_prop_string(device: &IMMDevice, key: &PROPERTYKEY) -> Option<String> {
+/// Capacités matérielles maximales d'un endpoint (sonde `IsFormatSupported`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeviceCapabilities {
+    pub max_format: Option<AudioFormat>,
+    pub supported_rates: Vec<u32>,
+    pub supported_bits: Vec<u16>,
+}
+
+fn read_store_string(store: &IPropertyStore, key: &PROPERTYKEY) -> Option<String> {
     unsafe {
-        let store = device.OpenPropertyStore(STGM_READ).ok()?;
         let pv = store.GetValue(key).ok()?;
         let pw = PropVariantToStringAlloc(&pv).ok()?;
         let s = pwstr_to_string(pw);
@@ -277,13 +285,13 @@ fn read_prop_string(device: &IMMDevice, key: &PROPERTYKEY) -> Option<String> {
 }
 
 fn friendly_name(device: &IMMDevice) -> Option<String> {
-    read_prop_string(device, &PKEY_Device_FriendlyName)
+    let store = unsafe { device.OpenPropertyStore(STGM_READ) }.ok()?;
+    read_store_string(&store, &PKEY_Device_FriendlyName)
 }
 
 /// Lit le format matériel réel configuré dans Windows (`PKEY_AudioEngine_DeviceFormat`).
-fn device_configured_format(device: &IMMDevice) -> Option<AudioFormat> {
+fn read_store_device_format(store: &IPropertyStore) -> Option<AudioFormat> {
     unsafe {
-        let store = device.OpenPropertyStore(STGM_READ).ok()?;
         let pv = store.GetValue(&PKEY_AudioEngine_DeviceFormat).ok()?;
         if pv.Anonymous.Anonymous.vt != VT_BLOB {
             return None;
@@ -409,8 +417,9 @@ fn probe_device_capabilities(
     (best, rates, bits)
 }
 
-/// Liste les endpoints actifs pour le flux demandé, point par défaut en tête.
-pub fn enumerate_devices(flow: Flow) -> Result<Vec<DeviceInfo>, String> {
+/// Énumération rapide des endpoints actifs sans la sonde `IsFormatSupported`
+/// (un seul `OpenPropertyStore` par périphérique, idéale au démarrage).
+pub fn enumerate_devices_fast(flow: Flow) -> Result<Vec<DeviceInfo>, String> {
     let _com = ComGuard::new();
     let enumerator: IMMDeviceEnumerator =
         unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
@@ -437,14 +446,23 @@ pub fn enumerate_devices(flow: Flow) -> Result<Vec<DeviceInfo>, String> {
         let Some(id) = device_id(&device) else {
             continue;
         };
-        let name = friendly_name(&device).unwrap_or_else(|| "Périphérique audio sans nom".into());
-        let role_name = read_prop_string(&device, &PKEY_Device_DeviceDesc);
-        let adapter_name = read_prop_string(&device, &PKEY_DeviceInterface_FriendlyName);
+        let store = unsafe { device.OpenPropertyStore(STGM_READ) }.ok();
+        let name = store
+            .as_ref()
+            .and_then(|s| read_store_string(s, &PKEY_Device_FriendlyName))
+            .unwrap_or_else(|| "Périphérique audio sans nom".into());
+        let role_name = store
+            .as_ref()
+            .and_then(|s| read_store_string(s, &PKEY_Device_DeviceDesc));
+        let adapter_name = store
+            .as_ref()
+            .and_then(|s| read_store_string(s, &PKEY_DeviceInterface_FriendlyName));
         let is_default = default_id.as_deref() == Some(id.as_str());
         let is_virtual = is_virtual_name(&name);
-        let format = device_configured_format(&device).or_else(|| endpoint_mix_format(&device));
-        let (max_format, supported_rates, supported_bits) =
-            probe_device_capabilities(&device, format);
+        let format = store
+            .as_ref()
+            .and_then(read_store_device_format)
+            .or_else(|| endpoint_mix_format(&device));
         out.push(DeviceInfo {
             id,
             display_name: name.clone(),
@@ -454,9 +472,9 @@ pub fn enumerate_devices(flow: Flow) -> Result<Vec<DeviceInfo>, String> {
             is_default,
             is_virtual,
             format,
-            max_format,
-            supported_rates,
-            supported_bits,
+            max_format: format,
+            supported_rates: Vec::new(),
+            supported_bits: Vec::new(),
         });
     }
 
@@ -467,6 +485,64 @@ pub fn enumerate_devices(flow: Flow) -> Result<Vec<DeviceInfo>, String> {
             .cmp(&a.is_default)
             .then_with(|| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()))
     });
+    Ok(out)
+}
+
+/// Sonde les capacités matérielles maximales (`IsFormatSupported`) pour une
+/// liste d'identifiants d'endpoints. À exécuter en arrière-plan après le démarrage.
+pub fn probe_capabilities_by_id(
+    targets: &[(String, Option<AudioFormat>)],
+) -> HashMap<String, DeviceCapabilities> {
+    let mut map = HashMap::with_capacity(targets.len());
+    if targets.is_empty() {
+        return map;
+    }
+    let _com = ComGuard::new();
+    let Ok(enumerator) = (unsafe {
+        CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+    }) else {
+        return map;
+    };
+    for (id, fallback) in targets {
+        let Ok(device) = open_device(&enumerator, id) else {
+            continue;
+        };
+        let (max_format, supported_rates, supported_bits) =
+            probe_device_capabilities(&device, *fallback);
+        map.insert(
+            id.clone(),
+            DeviceCapabilities {
+                max_format,
+                supported_rates,
+                supported_bits,
+            },
+        );
+    }
+    map
+}
+
+/// Fusionne les capacités matérielles sondées dans une liste de `DeviceInfo`.
+pub fn apply_capabilities(
+    devices: &mut [DeviceInfo],
+    caps: &HashMap<String, DeviceCapabilities>,
+) {
+    for dev in devices.iter_mut() {
+        if let Some(c) = caps.get(&dev.id) {
+            dev.max_format = c.max_format.or(dev.format);
+            dev.supported_rates = c.supported_rates.clone();
+            dev.supported_bits = c.supported_bits.clone();
+        }
+    }
+}
+
+/// Liste les endpoints actifs avec sonde complète des capacités matérielles,
+/// point par défaut en tête.
+pub fn enumerate_devices(flow: Flow) -> Result<Vec<DeviceInfo>, String> {
+    let mut out = enumerate_devices_fast(flow)?;
+    let targets: Vec<(String, Option<AudioFormat>)> =
+        out.iter().map(|d| (d.id.clone(), d.format)).collect();
+    let caps = probe_capabilities_by_id(&targets);
+    apply_capabilities(&mut out, &caps);
     Ok(out)
 }
 
@@ -556,5 +632,47 @@ mod tests {
         assert_eq!(devs[2].display_name, "High Definition Audio Device · Casque");
         assert_eq!(devs[3].display_name, "Odyssey G5");
         assert_eq!(devs[4].display_name, "Patchd Desktop");
+    }
+
+    #[test]
+    fn apply_capabilities_merges_only_matching_ids() {
+        let cur = AudioFormat {
+            sample_rate: 48_000,
+            channels: 2,
+            block_align: 8,
+            format: SampleFormat::F32,
+            bits: 32,
+            valid_bits: 32,
+        };
+        let max = AudioFormat {
+            sample_rate: 192_000,
+            channels: 2,
+            block_align: 8,
+            format: SampleFormat::I24,
+            bits: 32,
+            valid_bits: 24,
+        };
+        let mut devs = vec![mk("dev-a", None, None), mk("dev-b", None, None)];
+        devs[0].format = Some(cur);
+        devs[0].max_format = Some(cur);
+        devs[1].format = Some(cur);
+        devs[1].max_format = Some(cur);
+
+        let mut caps = HashMap::new();
+        caps.insert(
+            "dev-a".to_string(),
+            DeviceCapabilities {
+                max_format: Some(max),
+                supported_rates: vec![48_000, 96_000, 192_000],
+                supported_bits: vec![16, 24],
+            },
+        );
+        apply_capabilities(&mut devs, &caps);
+        assert_eq!(devs[0].max_format, Some(max));
+        assert_eq!(devs[0].supported_rates, vec![48_000, 96_000, 192_000]);
+        assert_eq!(devs[0].supported_bits, vec![16, 24]);
+        assert_eq!(devs[1].max_format, Some(cur));
+        assert!(devs[1].supported_rates.is_empty());
+        assert!(devs[1].supported_bits.is_empty());
     }
 }

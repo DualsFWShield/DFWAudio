@@ -120,6 +120,7 @@ struct RouteState {
 pub struct Engine {
     event_tx: Sender<EngineEvent>,
     pub events: Receiver<EngineEvent>,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
     outputs: HashMap<String, OutputHandle>,
     failed_controls: HashMap<String, Arc<OutputControl>>,
     routes: Vec<RouteState>,
@@ -143,6 +144,7 @@ impl Engine {
         Self {
             event_tx,
             events,
+            wake: None,
             outputs: HashMap::new(),
             failed_controls: HashMap::new(),
             routes: Vec::new(),
@@ -151,6 +153,11 @@ impl Engine {
             master_gain: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             cached_apps: Vec::new(),
         }
+    }
+
+    /// Callback appelé après chaque événement envoyé sur `events` pour réveiller l'UI.
+    pub fn set_wake_callback(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        self.wake = Some(wake);
     }
 
     // ------------------------------------------------------------------ Sorties
@@ -189,6 +196,7 @@ impl Engine {
         let taps_for_thread = taps.clone();
         let stop_for_thread = stop.clone();
         let master_for_thread = self.master_gain.clone();
+        let wake_for_thread = self.wake.clone();
         let join = thread::Builder::new()
             .name(format!("dfw-out-{}", self.outputs.len()))
             .spawn(move || {
@@ -201,6 +209,7 @@ impl Engine {
                     stop_for_thread,
                     events,
                     master_for_thread,
+                    wake_for_thread,
                 );
             })
             .map_err(|e| format!("impossible de lancer le thread de sortie : {e}"))?;
@@ -578,6 +587,7 @@ impl Engine {
 
         let latency = self.latency;
         let event_tx = self.event_tx.clone();
+        let wake = self.wake.clone();
 
         for r in &mut self.routes {
             // Nettoie d'abord les workers terminés.
@@ -619,6 +629,7 @@ impl Engine {
                                 r.spec.id.clone(),
                                 latency,
                                 event_tx.clone(),
+                                wake.clone(),
                             );
                             if let Some(w) = worker {
                                 r.workers.insert(want_key, w);
@@ -657,6 +668,7 @@ impl Engine {
                                     pid,
                                     label,
                                     event_tx.clone(),
+                                    wake.clone(),
                                 ) {
                                     r.workers.insert(key, w);
                                 }
@@ -702,6 +714,7 @@ impl Engine {
                                 pid,
                                 display_name.clone(),
                                 event_tx.clone(),
+                                wake.clone(),
                             ) {
                                 r.workers.insert(key, w);
                             }
@@ -718,6 +731,7 @@ impl Engine {
                             false,
                             latency,
                             event_tx.clone(),
+                            wake.clone(),
                         ) {
                             r.workers.insert(key, w);
                         }
@@ -733,6 +747,7 @@ impl Engine {
                             true,
                             latency,
                             event_tx.clone(),
+                            wake.clone(),
                         ) {
                             r.workers.insert(key, w);
                         }
@@ -790,6 +805,7 @@ fn spawn_system_worker(
     route_id: String,
     latency: LatencyMode,
     events: Sender<EngineEvent>,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> Option<CaptureWorker> {
     let hub = Arc::new(Hub::new());
     let stop = Arc::new(AtomicBool::new(false));
@@ -815,6 +831,9 @@ fn spawn_system_worker(
             if let Some(e) = err {
                 logger::error(format!("Capture système : {e}"));
                 let _ = events.send(EngineEvent::RouteError { route_id, error: e });
+                if let Some(cb) = wake {
+                    cb();
+                }
             }
         })
         .ok()?;
@@ -833,6 +852,7 @@ fn spawn_app_worker(
     pid: u32,
     label: String,
     events: Sender<EngineEvent>,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> Option<CaptureWorker> {
     let hub = Arc::new(Hub::new());
     let stop = Arc::new(AtomicBool::new(false));
@@ -858,6 +878,9 @@ fn spawn_app_worker(
             if let Some(e) = err {
                 logger::warn(format!("Capture appli ({route_id}) : {e}"));
                 let _ = events.send(EngineEvent::RouteError { route_id, error: e });
+                if let Some(cb) = wake {
+                    cb();
+                }
             }
         })
         .ok()?;
@@ -877,6 +900,7 @@ fn spawn_endpoint_worker(
     is_loopback: bool,
     latency: LatencyMode,
     events: Sender<EngineEvent>,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> Option<CaptureWorker> {
     let hub = Arc::new(Hub::new());
     let stop = Arc::new(AtomicBool::new(false));
@@ -902,6 +926,9 @@ fn spawn_endpoint_worker(
             if let Some(e) = err {
                 logger::error(format!("Capture périphérique ({route_id}) : {e}"));
                 let _ = events.send(EngineEvent::RouteError { route_id, error: e });
+                if let Some(cb) = wake {
+                    cb();
+                }
             }
         })
         .ok()?;

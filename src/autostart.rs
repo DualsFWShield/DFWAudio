@@ -6,12 +6,17 @@
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
-    HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SAM_FLAGS, REG_SZ, REG_VALUE_TYPE,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE,
+    REG_SAM_FLAGS, REG_SZ, REG_VALUE_TYPE,
 };
 
 const RUN_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const VALUE_NAME: PCWSTR = w!("DFWAudioRouter");
+const SERIALIZE_SUBKEY: PCWSTR =
+    w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Serialize");
+const STARTUP_DELAY_VALUE: PCWSTR = w!("StartupDelayInMSec");
+const WAIT_IDLE_VALUE: PCWSTR = w!("WaitForIdleState");
 
 fn open_run_key(access: REG_SAM_FLAGS) -> Result<HKEY, String> {
     let mut key = HKEY(std::ptr::null_mut());
@@ -129,5 +134,124 @@ pub fn set(enabled: bool, start_minimized: bool) -> Result<(), String> {
         enable(start_minimized)
     } else {
         disable()
+    }
+}
+
+fn parse_dword_le(bytes: &[u8]) -> Option<u32> {
+    let arr: [u8; 4] = bytes.try_into().ok()?;
+    Some(u32::from_le_bytes(arr))
+}
+
+/// `true` si le délai artificiel de démarrage Explorer (~10 s pour `HKCU\...\Run`)
+/// est désactivé pour l'utilisateur courant (`StartupDelayInMSec == 0`).
+pub fn is_fast_boot_enabled() -> bool {
+    let mut key = HKEY(std::ptr::null_mut());
+    let err =
+        unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, SERIALIZE_SUBKEY, None, KEY_QUERY_VALUE, &mut key) };
+    if err != ERROR_SUCCESS {
+        return false;
+    }
+    let mut kind = REG_VALUE_TYPE(0);
+    let mut buf = [0u8; 4];
+    let mut size = buf.len() as u32;
+    let err2 = unsafe {
+        RegQueryValueExW(
+            key,
+            STARTUP_DELAY_VALUE,
+            None,
+            Some(&mut kind),
+            Some(buf.as_mut_ptr()),
+            Some(&mut size),
+        )
+    };
+    unsafe {
+        let _ = RegCloseKey(key);
+    }
+    err2 == ERROR_SUCCESS && kind == REG_DWORD && parse_dword_le(&buf[..size as usize]) == Some(0)
+}
+
+/// Active ou désactive la suppression du délai Windows Explorer au démarrage
+/// (sans droits administrateur ; s'applique aux entrées `HKCU\...\Run` de cet utilisateur).
+pub fn set_fast_boot(enabled: bool) -> Result<(), String> {
+    if enabled {
+        let mut key = HKEY(std::ptr::null_mut());
+        let err = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                SERIALIZE_SUBKEY,
+                None,
+                None,
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                None,
+                &mut key,
+                None,
+            )
+        };
+        if err != ERROR_SUCCESS {
+            return Err(format!(
+                "accès à Explorer\\Serialize impossible (code {})",
+                err.0
+            ));
+        }
+        let zero = 0u32.to_le_bytes();
+        let e1 = unsafe { RegSetValueExW(key, STARTUP_DELAY_VALUE, None, REG_DWORD, Some(&zero)) };
+        let e2 = unsafe { RegSetValueExW(key, WAIT_IDLE_VALUE, None, REG_DWORD, Some(&zero)) };
+        unsafe {
+            let _ = RegCloseKey(key);
+        }
+        if e1 != ERROR_SUCCESS {
+            return Err(format!(
+                "écriture de StartupDelayInMSec impossible (code {})",
+                e1.0
+            ));
+        }
+        if e2 != ERROR_SUCCESS {
+            return Err(format!(
+                "écriture de WaitForIdleState impossible (code {})",
+                e2.0
+            ));
+        }
+        Ok(())
+    } else {
+        let mut key = HKEY(std::ptr::null_mut());
+        let err =
+            unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, SERIALIZE_SUBKEY, None, KEY_SET_VALUE, &mut key) };
+        if err == ERROR_FILE_NOT_FOUND {
+            return Ok(());
+        }
+        if err != ERROR_SUCCESS {
+            return Err(format!(
+                "accès à Explorer\\Serialize impossible (code {})",
+                err.0
+            ));
+        }
+        let e1 = unsafe { RegDeleteValueW(key, STARTUP_DELAY_VALUE) };
+        let e2 = unsafe { RegDeleteValueW(key, WAIT_IDLE_VALUE) };
+        unsafe {
+            let _ = RegCloseKey(key);
+        }
+        for e in [e1, e2] {
+            if e != ERROR_SUCCESS && e != ERROR_FILE_NOT_FOUND {
+                return Err(format!(
+                    "suppression de la clé Explorer\\Serialize impossible (code {})",
+                    e.0
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_little_endian_dword_safely() {
+        assert_eq!(parse_dword_le(&0u32.to_le_bytes()), Some(0));
+        assert_eq!(parse_dword_le(&10_000u32.to_le_bytes()), Some(10_000));
+        assert_eq!(parse_dword_le(&[0, 0]), None);
+        assert_eq!(parse_dword_le(&[0, 0, 0, 0, 0]), None);
     }
 }

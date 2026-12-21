@@ -6,6 +6,7 @@
 use super::ComGuard;
 use crossbeam_channel::{unbounded, Receiver, RecvTimeoutError, Sender};
 use parking_lot::Mutex;
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use windows::core::{implement, PCWSTR};
@@ -34,13 +35,13 @@ fn pcwstr_to_string(p: &PCWSTR) -> String {
 #[implement(IMMNotificationClient)]
 struct NotificationClient {
     tx: Sender<HotplugEvent>,
-    ctx: egui::Context,
+    wake: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl NotificationClient {
     fn emit(&self, ev: HotplugEvent) {
         let _ = self.tx.send(ev);
-        self.ctx.request_repaint();
+        (self.wake)();
     }
 }
 
@@ -92,7 +93,7 @@ pub struct HotplugWatcher {
 }
 
 impl HotplugWatcher {
-    pub fn start(ctx: egui::Context) -> Self {
+    pub fn start(wake: Arc<dyn Fn() + Send + Sync>) -> Self {
         let (tx, rx) = unbounded();
         let (stop_tx, stop_rx) = unbounded();
         let join = thread::Builder::new()
@@ -108,7 +109,7 @@ impl HotplugWatcher {
                 }) else {
                     return;
                 };
-                let client: IMMNotificationClient = NotificationClient { tx, ctx }.into();
+                let client: IMMNotificationClient = NotificationClient { tx, wake }.into();
                 let registered =
                     unsafe { enumerator.RegisterEndpointNotificationCallback(&client) }.is_ok();
                 loop {

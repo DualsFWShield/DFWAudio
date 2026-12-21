@@ -1,25 +1,25 @@
 //! Volume master appliqué dans le moteur audio (atténuation des sorties).
 //!
-//! Le volume master n'agit **pas** sur le volume Windows : il réduit le gain
-//! (en dB) de toutes les sorties actives via un gain linéaire 0..1 partagé avec
-//! les threads de sortie (`Engine::master_gain`).
+//! Le volume master agit sur toutes les sorties actives via un gain linéaire 0..1
+//! partagé avec les threads de sortie (`Engine::master_gain`).
 //!
-//! Pour que les touches de volume du clavier, les potentiomètres, la molette
-//! et le mélangeur Windows règlent quand même ce volume master, un thread dédié
-//! (COM MTA) surveille l'`IAudioEndpointVolume` de la sortie de lecture par
-//! défaut :
+//! Un thread dédié (COM MTA) surveille l'`IAudioEndpointVolume` de la sortie de
+//! lecture par défaut selon trois modes :
 //!
-//! - il mémorise le volume et le mute « de référence » de l'endpoint ;
-//! - nos propres restaurations utilisent un `guidEventContext` dédié afin de ne
-//!   jamais déclencher d'écho `OnNotify` ;
-//! - lorsqu'un endpoint est muet (ou sur un câble virtuel), un cran de molette
-//!   Windows émet souvent `SetMute(FALSE)` juste avant `VolumeStepUp/Down` :
-//!   une machine d'état (`ExternalVolumeTracker`) coalesce ce dé-mute pendant
-//!   70 ms pour qu'il ne soit jamais confondu avec un appui sur la touche Muet ;
-//! - sur un câble virtuel (ex. `Patchd Desktop`) ou une sortie physique isolée
-//!   mise en muet, la référence est parquée à 50 % (et dé-mutée si virtuelle)
-//!   pour garantir ±50 % de marge dans les deux sens ; l'état d'origine est
-//!   restauré à la libération de la session.
+//! - `MirrorVolumeAndMute` (câble virtuel ou sortie isolée non forcée en muet) :
+//!   reflète fidèlement volume et muet dans les deux sens (OSD Windows, curseur
+//!   Paramètres audio, touches clavier et UI).
+//! - `MirrorVolumeForceMute` (sortie physique secondaire isolée mise en muet) :
+//!   reflète fidèlement le volume réel dans les deux sens tout en maintenant la
+//!   sortie physique muette ; une machine d'état (`ExternalVolumeTracker`)
+//!   coalesce le dé-mute automatique émis par Windows sur un cran de molette
+//!   (70 ms) et ignore les rebonds de muet aux bornes 0 % / 100 % (180 ms).
+//! - `RelativeRestore` (sortie par défaut non isolée, également utilisée comme
+//!   sortie DFW) : conserve la variation relative clavier/molette et restaure
+//!   l'endpoint Windows pour éviter toute double atténuation.
+//!
+//! Nos propres écritures utilisent `OUR_EVENT_CONTEXT` pour ne jamais provoquer
+//! d'écho `OnNotify`. L'état d'origine est restauré à la libération de session.
 
 use super::devices::{default_render_endpoint, is_virtual_name};
 use super::volume::master_slider_to_gain;
@@ -47,12 +47,35 @@ const OUR_EVENT_CONTEXT: GUID = GUID::from_u128(0x6d8e4b2a_9c14_4f7e_a31b_7e5c2a
 const UNMUTE_COALESCE_WINDOW: Duration = Duration::from_millis(70);
 
 /// Fenêtre pendant laquelle un changement de mute suivant immédiatement une
-/// variation de volume est ignoré (traîne d'un même cran de molette).
-const POST_VOL_MUTE_IGNORE: Duration = Duration::from_millis(90);
+/// variation de volume est ignoré (traîne d'un cran de molette ou rebond 0/100 %).
+const POST_VOL_MUTE_IGNORE: Duration = Duration::from_millis(180);
+
+/// Mode de synchronisation entre le volume master DFW et la sortie par défaut Windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EndpointMode {
+    /// Sortie non isolée (sortie physique également utilisée par DFW) : deltas relatifs + restauration.
+    RelativeRestore,
+    /// Sortie physique isolée forcée en muet : volume miroir bidirectionnel, muet maintenu actif.
+    MirrorVolumeForceMute,
+    /// Câble virtuel ou sortie isolée non forcée en muet : volume et muet miroirs bidirectionnels.
+    MirrorVolumeAndMute,
+}
+
+fn endpoint_mode(isolated: bool, is_virtual: bool, force_muted: bool) -> EndpointMode {
+    if force_muted {
+        EndpointMode::MirrorVolumeForceMute
+    } else if isolated || is_virtual {
+        EndpointMode::MirrorVolumeAndMute
+    } else {
+        EndpointMode::RelativeRestore
+    }
+}
 
 enum Command {
     /// L'endpoint a changé (notification COM externe) : relire volume et mute.
     Wake,
+    /// Pousse le volume/mute master courant (ou change de mode) vers l'endpoint isolé.
+    PushToEndpoint,
     /// Re-synchronise tout de suite (sortie par défaut changée, erreur…).
     Refresh,
     Shutdown,
@@ -62,7 +85,7 @@ enum Command {
 struct Shared {
     /// Position du curseur volume master (0..1).
     volume: AtomicU32,
-    /// Mute master (appliqué aux sorties, pas à Windows).
+    /// Mute master (appliqué aux sorties, et reflété sur les sorties isolées non forcées).
     mute: AtomicBool,
     /// `true` tant qu'une sortie par défaut est surveillée.
     available: AtomicBool,
@@ -70,12 +93,23 @@ struct Shared {
     device_name: Mutex<String>,
     /// Gain effectif (0 si muet, sinon courbe perceptive de `volume`) lu par les threads de sortie.
     gain_sink: Arc<AtomicU32>,
+    /// `true` lorsque la sortie par défaut actuelle est isolée (hors sorties actives DFW).
+    isolated_sink: AtomicBool,
     /// `true` lorsque l'isolation anti-écho utilise une sortie physique mise en muet
     /// (pour empêcher les touches de volume Windows de la dé-muter).
     sink_force_muted: Arc<AtomicBool>,
+    /// Callback optionnel pour réveiller l'UI (tooltip tray + autosave en arrière-plan).
+    wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl Shared {
+    fn notify_wake(&self) {
+        let cb = self.wake.lock().clone();
+        if let Some(f) = cb {
+            f();
+        }
+    }
+
     /// Publie le gain effectif (courbe perceptive) vers le moteur audio.
     fn publish_gain(&self) {
         let volume = f32::from_bits(self.volume.load(Ordering::Relaxed)).clamp(0.0, 1.0);
@@ -92,7 +126,9 @@ impl Shared {
 /// Actions décidées par `ExternalVolumeTracker::on_sample`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct SyncActions {
+    volume_absolute: Option<f32>,
     volume_delta: Option<f32>,
+    mute_absolute: Option<bool>,
     unmute_master: bool,
     toggle_mute: bool,
     restore_volume: bool,
@@ -100,7 +136,8 @@ struct SyncActions {
 }
 
 /// Machine d'état pure qui évite que le dé-mute automatique émis par Windows
-/// sur un cran de molette/touche volume ne bascule le mute master un step sur deux.
+/// sur un cran de molette/touche volume ne bascule le mute master un step sur deux,
+/// et reflète le volume réel sur les sorties isolées.
 struct ExternalVolumeTracker {
     baseline_volume: f32,
     baseline_mute: bool,
@@ -123,33 +160,83 @@ impl ExternalVolumeTracker {
         now: Instant,
         observed_vol: f32,
         observed_mute: bool,
-        force_muted: bool,
+        mode: EndpointMode,
     ) -> SyncActions {
         let mut actions = SyncActions::default();
-        let effective_baseline_mute = force_muted || self.baseline_mute;
         let delta = observed_vol - self.baseline_volume;
         let vol_changed = delta.abs() > 0.004;
-        let mute_changed = observed_mute != effective_baseline_mute;
 
-        if vol_changed {
-            self.last_vol_change_at = Some(now);
-            self.pending_mute_toggle_at = None;
-            actions.volume_delta = Some(delta);
-            actions.unmute_master = delta > 0.0;
-            actions.restore_volume = true;
-            actions.restore_mute = mute_changed;
-        } else if mute_changed {
-            actions.restore_mute = true;
-            let in_post_vol_ignore = self
-                .last_vol_change_at
-                .map(|t| now.saturating_duration_since(t) < POST_VOL_MUTE_IGNORE)
-                .unwrap_or(false);
-            if !in_post_vol_ignore {
-                if (effective_baseline_mute && !observed_mute) || self.baseline_volume <= 0.02 {
-                    self.pending_mute_toggle_at
-                        .get_or_insert(now + UNMUTE_COALESCE_WINDOW);
-                } else {
-                    actions.toggle_mute = true;
+        match mode {
+            EndpointMode::MirrorVolumeAndMute => {
+                let mute_changed = observed_mute != self.baseline_mute;
+                if vol_changed {
+                    self.baseline_volume = observed_vol;
+                    self.last_vol_change_at = Some(now);
+                    self.pending_mute_toggle_at = None;
+                    actions.volume_absolute = Some(observed_vol);
+                    if mute_changed {
+                        self.baseline_mute = observed_mute;
+                        actions.mute_absolute = Some(observed_mute);
+                    } else if delta > 0.0 {
+                        actions.unmute_master = true;
+                    }
+                } else if mute_changed {
+                    self.baseline_mute = observed_mute;
+                    actions.mute_absolute = Some(observed_mute);
+                }
+            }
+            EndpointMode::MirrorVolumeForceMute => {
+                let mute_changed = !observed_mute;
+                if vol_changed {
+                    self.baseline_volume = observed_vol;
+                    self.last_vol_change_at = Some(now);
+                    self.pending_mute_toggle_at = None;
+                    actions.volume_absolute = Some(observed_vol);
+                    actions.unmute_master = delta > 0.0;
+                    actions.restore_volume = false;
+                    actions.restore_mute = mute_changed;
+                } else if mute_changed {
+                    actions.restore_mute = true;
+                    let in_post_vol_ignore = self
+                        .last_vol_change_at
+                        .map(|t| now.saturating_duration_since(t) < POST_VOL_MUTE_IGNORE)
+                        .unwrap_or(false);
+                    if in_post_vol_ignore {
+                        if self.baseline_volume <= 0.01 || self.baseline_volume >= 0.99 {
+                            self.last_vol_change_at = Some(now);
+                        }
+                    } else {
+                        self.pending_mute_toggle_at
+                            .get_or_insert(now + UNMUTE_COALESCE_WINDOW);
+                    }
+                }
+            }
+            EndpointMode::RelativeRestore => {
+                let effective_baseline_mute = self.baseline_mute;
+                let mute_changed = observed_mute != effective_baseline_mute;
+                if vol_changed {
+                    self.last_vol_change_at = Some(now);
+                    self.pending_mute_toggle_at = None;
+                    actions.volume_delta = Some(delta);
+                    actions.unmute_master = delta > 0.0;
+                    actions.restore_volume = true;
+                    actions.restore_mute = mute_changed;
+                } else if mute_changed {
+                    actions.restore_mute = true;
+                    let in_post_vol_ignore = self
+                        .last_vol_change_at
+                        .map(|t| now.saturating_duration_since(t) < POST_VOL_MUTE_IGNORE)
+                        .unwrap_or(false);
+                    if !in_post_vol_ignore {
+                        if (effective_baseline_mute && !observed_mute)
+                            || self.baseline_volume <= 0.02
+                        {
+                            self.pending_mute_toggle_at
+                                .get_or_insert(now + UNMUTE_COALESCE_WINDOW);
+                        } else {
+                            actions.toggle_mute = true;
+                        }
+                    }
                 }
             }
         }
@@ -195,9 +282,11 @@ struct Session {
     id: String,
     endpoint: IAudioEndpointVolume,
     tracker: ExternalVolumeTracker,
+    mode: EndpointMode,
     original_volume: f32,
     original_mute: bool,
-    parked: bool,
+    modified_endpoint: bool,
+    restore_mute_on_release: bool,
     is_virtual: bool,
     subscribed: bool,
     notify: IAudioEndpointVolumeCallback,
@@ -222,7 +311,9 @@ impl MasterVolume {
             device_id: Mutex::new(String::new()),
             device_name: Mutex::new(String::new()),
             gain_sink,
+            isolated_sink: AtomicBool::new(false),
             sink_force_muted: Arc::new(AtomicBool::new(false)),
+            wake: Mutex::new(None),
         });
         shared.publish_gain();
         let (tx, rx) = unbounded();
@@ -259,8 +350,8 @@ impl MasterVolume {
         self.shared.device_name.lock().clone()
     }
 
-    /// Règle le volume master : atténue immédiatement toutes les sorties.
-    /// Ne modifie jamais le volume Windows.
+    /// Règle le volume master : atténue immédiatement toutes les sorties et
+    /// reflète la valeur sur la sortie isolée Windows si active.
     pub fn set_volume(&self, volume: f32) {
         let v = if volume.is_finite() {
             volume.clamp(0.0, 1.0)
@@ -269,15 +360,24 @@ impl MasterVolume {
         };
         self.shared.volume.store(v.to_bits(), Ordering::Relaxed);
         self.shared.publish_gain();
+        let _ = self.tx.send(Command::PushToEndpoint);
     }
 
     pub fn set_mute(&self, mute: bool) {
         self.shared.mute.store(mute, Ordering::Relaxed);
         self.shared.publish_gain();
+        let _ = self.tx.send(Command::PushToEndpoint);
     }
 
     pub fn toggle_mute(&self) {
         self.set_mute(!self.is_muted());
+    }
+
+    /// Indique si la sortie par défaut Windows est isolée (hors sorties actives DFW).
+    pub fn set_isolated_sink(&self, isolated: bool) {
+        if self.shared.isolated_sink.swap(isolated, Ordering::AcqRel) != isolated {
+            let _ = self.tx.send(Command::PushToEndpoint);
+        }
     }
 
     /// Relance immédiatement une synchronisation avec la sortie par défaut.
@@ -289,6 +389,11 @@ impl MasterVolume {
     /// actuelle est une sortie physique secondaire forcée en muet.
     pub fn sink_force_muted_flag(&self) -> Arc<AtomicBool> {
         self.shared.sink_force_muted.clone()
+    }
+
+    /// Enregistre un callback de réveil appelé lors d'une variation externe.
+    pub fn set_wake_callback(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        *self.shared.wake.lock() = Some(wake);
     }
 }
 
@@ -332,9 +437,11 @@ fn worker(shared: Arc<Shared>, rx: Receiver<Command>, callback_tx: Sender<Comman
         }
 
         let mut sync = false;
+        let mut push = false;
         match rx.recv_timeout(wait) {
             Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
             Ok(Command::Refresh) => force_enum = true,
+            Ok(Command::PushToEndpoint) => push = true,
             Ok(Command::Wake) => sync = true,
             Err(RecvTimeoutError::Timeout) => sync = true,
         }
@@ -342,6 +449,7 @@ fn worker(shared: Arc<Shared>, rx: Receiver<Command>, callback_tx: Sender<Comman
             match rx.try_recv() {
                 Ok(Command::Shutdown) => break 'main,
                 Ok(Command::Refresh) => force_enum = true,
+                Ok(Command::PushToEndpoint) => push = true,
                 Ok(Command::Wake) => sync = true,
                 Err(_) => break,
             }
@@ -356,6 +464,8 @@ fn worker(shared: Arc<Shared>, rx: Receiver<Command>, callback_tx: Sender<Comman
                 let next = !shared.mute.load(Ordering::Relaxed);
                 shared.mute.store(next, Ordering::Relaxed);
                 shared.publish_gain();
+                shared.notify_wake();
+                push = true;
             }
         }
 
@@ -374,10 +484,11 @@ fn worker(shared: Arc<Shared>, rx: Receiver<Command>, callback_tx: Sender<Comman
                         if let Some(old) = session.take() {
                             release(old);
                         }
-                        session = enumerator.as_ref().and_then(|en| {
-                            let force_muted = shared.sink_force_muted.load(Ordering::Acquire);
-                            acquire(en, &id, &name, force_muted, &callback_tx)
-                        });
+                        session = enumerator
+                            .as_ref()
+                            .and_then(|en| acquire(en, &id, &name, &shared, &callback_tx));
+                    } else {
+                        push = true;
                     }
                     *shared.device_id.lock() = id;
                     *shared.device_name.lock() = name;
@@ -401,6 +512,13 @@ fn worker(shared: Arc<Shared>, rx: Receiver<Command>, callback_tx: Sender<Comman
                     NO_ENDPOINT_INTERVAL
                 };
         }
+
+        // 3) Miroir du volume/mute master (ou transition de mode) vers la sortie isolée.
+        if push {
+            if let Some(s) = session.as_mut() {
+                push_to_endpoint(s, &shared);
+            }
+        }
     }
 
     if let Some(old) = session.take() {
@@ -408,8 +526,79 @@ fn worker(shared: Arc<Shared>, rx: Receiver<Command>, callback_tx: Sender<Comman
     }
 }
 
+fn write_and_readback_scalar(endpoint: &IAudioEndpointVolume, vol: f32) -> f32 {
+    unsafe {
+        let _ = endpoint.SetMasterVolumeLevelScalar(vol, &OUR_EVENT_CONTEXT);
+        endpoint.GetMasterVolumeLevelScalar().unwrap_or(vol)
+    }
+}
+
+/// Synchronise l'état de l'endpoint isolé avec le volume/mute master courant
+/// et applique les transitions entre `RelativeRestore` et modes miroir.
+fn push_to_endpoint(s: &mut Session, shared: &Shared) {
+    let want_mode = endpoint_mode(
+        shared.isolated_sink.load(Ordering::Acquire),
+        s.is_virtual,
+        shared.sink_force_muted.load(Ordering::Acquire),
+    );
+    let master_vol = f32::from_bits(shared.volume.load(Ordering::Relaxed)).clamp(0.0, 1.0);
+    let master_mute = shared.mute.load(Ordering::Relaxed);
+
+    if want_mode == EndpointMode::MirrorVolumeForceMute {
+        s.restore_mute_on_release = false;
+    }
+
+    if want_mode != s.mode {
+        s.tracker.pending_mute_toggle_at = None;
+        if want_mode == EndpointMode::RelativeRestore {
+            if s.modified_endpoint {
+                unsafe {
+                    let _ = s
+                        .endpoint
+                        .SetMasterVolumeLevelScalar(s.original_volume, &OUR_EVENT_CONTEXT);
+                    if s.restore_mute_on_release {
+                        let _ = s.endpoint.SetMute(s.original_mute, &OUR_EVENT_CONTEXT);
+                    }
+                }
+                s.modified_endpoint = false;
+            }
+            s.tracker.baseline_volume = s.original_volume;
+            s.tracker.baseline_mute = s.original_mute;
+        } else {
+            s.modified_endpoint = true;
+            s.tracker.baseline_volume = write_and_readback_scalar(&s.endpoint, master_vol);
+            let target_mute = if want_mode == EndpointMode::MirrorVolumeForceMute {
+                true
+            } else {
+                master_mute
+            };
+            unsafe {
+                let _ = s.endpoint.SetMute(target_mute, &OUR_EVENT_CONTEXT);
+            }
+            s.tracker.baseline_mute = target_mute;
+        }
+        s.mode = want_mode;
+    } else if s.mode != EndpointMode::RelativeRestore {
+        if (s.tracker.baseline_volume - master_vol).abs() > 0.001 {
+            s.tracker.baseline_volume = write_and_readback_scalar(&s.endpoint, master_vol);
+        }
+        let target_mute = if s.mode == EndpointMode::MirrorVolumeForceMute {
+            true
+        } else {
+            master_mute
+        };
+        if s.tracker.baseline_mute != target_mute {
+            unsafe {
+                let _ = s.endpoint.SetMute(target_mute, &OUR_EVENT_CONTEXT);
+            }
+            s.tracker.baseline_mute = target_mute;
+        }
+    }
+}
+
 /// Compare l'état de l'endpoint à sa référence ; toute variation externe est
-/// reportée sur le volume master puis l'endpoint Windows est restauré.
+/// reportée sur le volume master (en valeur absolue sur sortie isolée, en delta
+/// relatif avec restauration sur sortie non isolée).
 fn sync_external(s: &mut Session, shared: &Shared) {
     let Ok(obs_vol) = (unsafe { s.endpoint.GetMasterVolumeLevelScalar() }) else {
         return;
@@ -417,23 +606,38 @@ fn sync_external(s: &mut Session, shared: &Shared) {
     let obs_mute = unsafe { s.endpoint.GetMute() }
         .map(|m| m.as_bool())
         .unwrap_or(s.tracker.baseline_mute);
-    let force_muted = shared.sink_force_muted.load(Ordering::Acquire);
-    let actions = s
-        .tracker
-        .on_sample(Instant::now(), obs_vol, obs_mute, force_muted);
+    let actions = s.tracker.on_sample(Instant::now(), obs_vol, obs_mute, s.mode);
 
-    if let Some(delta) = actions.volume_delta {
+    let mut changed = false;
+    if let Some(abs_vol) = actions.volume_absolute {
+        let next = ((abs_vol.clamp(0.0, 1.0) * 1000.0).round()) / 1000.0;
+        shared.volume.store(next.to_bits(), Ordering::Relaxed);
+        if let Some(m) = actions.mute_absolute {
+            shared.mute.store(m, Ordering::Relaxed);
+        } else if actions.unmute_master {
+            shared.mute.store(false, Ordering::Relaxed);
+        }
+        changed = true;
+    } else if let Some(delta) = actions.volume_delta {
         let current = f32::from_bits(shared.volume.load(Ordering::Relaxed));
         let next = ((current + delta).clamp(0.0, 1.0) * 1000.0).round() / 1000.0;
         shared.volume.store(next.to_bits(), Ordering::Relaxed);
         if actions.unmute_master {
             shared.mute.store(false, Ordering::Relaxed);
         }
-        shared.publish_gain();
+        changed = true;
+    } else if let Some(m) = actions.mute_absolute {
+        shared.mute.store(m, Ordering::Relaxed);
+        changed = true;
     } else if actions.toggle_mute {
         let next = !shared.mute.load(Ordering::Relaxed);
         shared.mute.store(next, Ordering::Relaxed);
+        changed = true;
+    }
+
+    if changed {
         shared.publish_gain();
+        shared.notify_wake();
     }
 
     if actions.restore_volume {
@@ -444,21 +648,25 @@ fn sync_external(s: &mut Session, shared: &Shared) {
         }
     }
     if actions.restore_mute {
-        let target_mute = force_muted || s.tracker.baseline_mute;
+        let target_mute = if s.mode == EndpointMode::MirrorVolumeForceMute {
+            true
+        } else {
+            s.tracker.baseline_mute
+        };
         unsafe {
             let _ = s.endpoint.SetMute(target_mute, &OUR_EVENT_CONTEXT);
         }
     }
 }
 
-/// Ouvre l'endpoint, mémorise son état d'origine, le parque à 50 % s'il est
-/// virtuel ou forcé en muet (pour toujours avoir ±50 % de marge à la molette),
-/// puis s'abonne aux notifications COM.
+/// Ouvre l'endpoint, mémorise son état d'origine, applique le mode approprié
+/// (miroir du volume réel sur sortie isolée / virtuelle, intact sur sortie non
+/// isolée), puis s'abonne aux notifications COM.
 fn acquire(
     en: &IMMDeviceEnumerator,
     id: &str,
     name: &str,
-    force_muted: bool,
+    shared: &Shared,
     callback_tx: &Sender<Command>,
 ) -> Option<Session> {
     let device = super::devices::open_device(en, id).ok()?;
@@ -468,20 +676,28 @@ fn acquire(
         .map(|m| m.as_bool())
         .unwrap_or(false);
     let is_virtual = is_virtual_name(name);
+    let isolated = shared.isolated_sink.load(Ordering::Acquire);
+    let force_muted = shared.sink_force_muted.load(Ordering::Acquire);
+    let mode = endpoint_mode(isolated, is_virtual, force_muted);
+    let master_vol = f32::from_bits(shared.volume.load(Ordering::Relaxed)).clamp(0.0, 1.0);
+    let master_mute = shared.mute.load(Ordering::Relaxed);
 
-    let (baseline_volume, baseline_mute, parked) = if is_virtual {
-        unsafe {
-            let _ = endpoint.SetMasterVolumeLevelScalar(0.50, &OUR_EVENT_CONTEXT);
-            let _ = endpoint.SetMute(false, &OUR_EVENT_CONTEXT);
+    let (baseline_volume, baseline_mute, modified_endpoint, restore_mute_on_release) = match mode {
+        EndpointMode::MirrorVolumeForceMute => {
+            let actual = write_and_readback_scalar(&endpoint, master_vol);
+            unsafe {
+                let _ = endpoint.SetMute(true, &OUR_EVENT_CONTEXT);
+            }
+            (actual, true, true, false)
         }
-        (0.50, false, true)
-    } else if force_muted {
-        unsafe {
-            let _ = endpoint.SetMasterVolumeLevelScalar(0.50, &OUR_EVENT_CONTEXT);
+        EndpointMode::MirrorVolumeAndMute => {
+            let actual = write_and_readback_scalar(&endpoint, master_vol);
+            unsafe {
+                let _ = endpoint.SetMute(master_mute, &OUR_EVENT_CONTEXT);
+            }
+            (actual, master_mute, true, true)
         }
-        (0.50, true, true)
-    } else {
-        (original_volume, original_mute, false)
+        EndpointMode::RelativeRestore => (original_volume, original_mute, false, false),
     };
 
     let notify: IAudioEndpointVolumeCallback = VolumeCallback {
@@ -493,9 +709,11 @@ fn acquire(
         id: id.to_string(),
         endpoint,
         tracker: ExternalVolumeTracker::new(baseline_volume, baseline_mute),
+        mode,
         original_volume,
         original_mute,
-        parked,
+        modified_endpoint,
+        restore_mute_on_release,
         is_virtual,
         subscribed,
         notify,
@@ -506,12 +724,12 @@ fn release(session: Session) {
     if session.subscribed {
         unsafe { session.endpoint.UnregisterControlChangeNotify(&session.notify) }.ok();
     }
-    if session.parked {
+    if session.modified_endpoint {
         unsafe {
             let _ = session
                 .endpoint
                 .SetMasterVolumeLevelScalar(session.original_volume, &OUR_EVENT_CONTEXT);
-            if session.is_virtual {
+            if session.restore_mute_on_release {
                 let _ = session
                     .endpoint
                     .SetMute(session.original_mute, &OUR_EVENT_CONTEXT);
@@ -526,20 +744,21 @@ mod tests {
 
     #[test]
     fn wheel_steps_on_muted_sink_never_toggle_mute() {
-        let mut tracker = ExternalVolumeTracker::new(0.50, true);
+        let mut tracker = ExternalVolumeTracker::new(0.70, true);
         let t0 = Instant::now();
         for step in 0..6 {
             let base = t0 + Duration::from_millis(step * 150);
+            let target = 0.70 + 0.02 * (step + 1) as f32;
             // 1) Windows émet SetMute(FALSE) juste avant le pas de volume.
-            let a1 = tracker.on_sample(base, 0.50, false, true);
+            let a1 = tracker.on_sample(base, tracker.baseline_volume, false, EndpointMode::MirrorVolumeForceMute);
             assert!(!a1.toggle_mute, "step {step}: ne doit pas basculer le mute");
             assert!(a1.restore_mute);
             // 2) Puis le vrai cran de volume arrive 5 ms plus tard.
-            let a2 = tracker.on_sample(base + Duration::from_millis(5), 0.52, false, true);
+            let a2 = tracker.on_sample(base + Duration::from_millis(5), target, false, EndpointMode::MirrorVolumeForceMute);
             assert!(!a2.toggle_mute, "step {step}: ne doit pas basculer le mute");
-            assert!((a2.volume_delta.unwrap() - 0.02).abs() < 1e-5);
+            assert!((a2.volume_absolute.unwrap() - target).abs() < 1e-5);
             assert!(a2.unmute_master);
-            assert!(a2.restore_volume);
+            assert!(!a2.restore_volume);
             assert!(a2.restore_mute);
             // 3) Même après 100 ms, aucun toggle en attente ne doit se déclencher.
             assert!(!tracker.poll_pending_mute(base + Duration::from_millis(100)));
@@ -548,9 +767,9 @@ mod tests {
 
     #[test]
     fn standalone_mute_button_on_muted_sink_toggles_after_window() {
-        let mut tracker = ExternalVolumeTracker::new(0.50, true);
+        let mut tracker = ExternalVolumeTracker::new(0.70, true);
         let t0 = Instant::now();
-        let a = tracker.on_sample(t0, 0.50, false, true);
+        let a = tracker.on_sample(t0, 0.70, false, EndpointMode::MirrorVolumeForceMute);
         assert!(!a.toggle_mute);
         assert!(a.restore_mute);
         assert!(!tracker.poll_pending_mute(t0 + Duration::from_millis(10)));
@@ -558,22 +777,114 @@ mod tests {
     }
 
     #[test]
-    fn wheel_step_then_trailing_mute_does_not_toggle() {
-        let mut tracker = ExternalVolumeTracker::new(0.50, false);
+    fn mirror_force_mute_tracks_windows_slider_and_wheel_without_restoring_volume() {
+        let mut tracker = ExternalVolumeTracker::new(0.70, true);
         let t0 = Instant::now();
-        let a1 = tracker.on_sample(t0, 0.48, false, false);
-        assert!((a1.volume_delta.unwrap() + 0.02).abs() < 1e-5);
-        let a2 = tracker.on_sample(t0 + Duration::from_millis(10), 0.50, true, false);
+        // Utilisateur glisse le curseur Paramètres Windows de 70 % à 42 %
+        let a1 = tracker.on_sample(t0, 0.42, true, EndpointMode::MirrorVolumeForceMute);
+        assert_eq!(a1.volume_absolute, Some(0.42));
+        assert!(!a1.restore_volume);
+        assert!(!a1.restore_mute);
+        assert!(!a1.unmute_master);
+        assert_eq!(tracker.baseline_volume, 0.42);
+        // Puis monte à 65 % avec dé-mute émis par Windows
+        let a2 = tracker.on_sample(
+            t0 + Duration::from_millis(200),
+            0.65,
+            false,
+            EndpointMode::MirrorVolumeForceMute,
+        );
+        assert_eq!(a2.volume_absolute, Some(0.65));
+        assert!(a2.unmute_master);
+        assert!(!a2.restore_volume);
+        assert!(a2.restore_mute);
+    }
+
+    #[test]
+    fn mirror_force_mute_wheel_at_boundaries_does_not_false_mute() {
+        let mut tracker = ExternalVolumeTracker::new(0.02, true);
+        let t0 = Instant::now();
+        // Cran vers 0 %
+        let a1 = tracker.on_sample(t0, 0.0, false, EndpointMode::MirrorVolumeForceMute);
+        assert_eq!(a1.volume_absolute, Some(0.0));
+        assert!(a1.restore_mute);
+        // Deux crans rapides de molette en butée 0 % (Windows renvoie SetMute(FALSE))
+        let a2 = tracker.on_sample(
+            t0 + Duration::from_millis(120),
+            0.0,
+            false,
+            EndpointMode::MirrorVolumeForceMute,
+        );
         assert!(!a2.toggle_mute);
         assert!(a2.restore_mute);
-        assert!(!tracker.poll_pending_mute(t0 + Duration::from_millis(120)));
+        assert!(!tracker.poll_pending_mute(t0 + Duration::from_millis(250)));
+
+        let a3 = tracker.on_sample(
+            t0 + Duration::from_millis(260),
+            0.0,
+            false,
+            EndpointMode::MirrorVolumeForceMute,
+        );
+        assert!(!a3.toggle_mute);
+        assert!(a3.restore_mute);
+        assert!(!tracker.poll_pending_mute(t0 + Duration::from_millis(400)));
+    }
+
+    #[test]
+    fn mirror_virtual_syncs_both_volume_and_mute_bidirectionally() {
+        let mut tracker = ExternalVolumeTracker::new(0.70, false);
+        let t0 = Instant::now();
+        let a1 = tracker.on_sample(t0, 0.35, false, EndpointMode::MirrorVolumeAndMute);
+        assert_eq!(a1.volume_absolute, Some(0.35));
+        assert!(!a1.restore_volume);
+        assert!(!a1.restore_mute);
+
+        let a2 = tracker.on_sample(
+            t0 + Duration::from_millis(50),
+            0.35,
+            true,
+            EndpointMode::MirrorVolumeAndMute,
+        );
+        assert_eq!(a2.mute_absolute, Some(true));
+        assert!(!a2.restore_mute);
+        assert!(tracker.baseline_mute);
+
+        let a3 = tracker.on_sample(
+            t0 + Duration::from_millis(100),
+            0.35,
+            false,
+            EndpointMode::MirrorVolumeAndMute,
+        );
+        assert_eq!(a3.mute_absolute, Some(false));
+        assert!(!a3.restore_mute);
+        assert!(!tracker.baseline_mute);
+    }
+
+    #[test]
+    fn relative_restore_mode_restores_volume_on_non_isolated_endpoint() {
+        let mut tracker = ExternalVolumeTracker::new(0.50, false);
+        let t0 = Instant::now();
+        let a1 = tracker.on_sample(t0, 0.48, false, EndpointMode::RelativeRestore);
+        assert!((a1.volume_delta.unwrap() + 0.02).abs() < 1e-5);
+        assert!(a1.restore_volume);
+        assert!(!a1.restore_mute);
+
+        let a2 = tracker.on_sample(
+            t0 + Duration::from_millis(10),
+            0.50,
+            true,
+            EndpointMode::RelativeRestore,
+        );
+        assert!(!a2.toggle_mute);
+        assert!(a2.restore_mute);
+        assert!(!tracker.poll_pending_mute(t0 + Duration::from_millis(220)));
     }
 
     #[test]
     fn unmuted_baseline_mute_key_toggles_immediately() {
         let mut tracker = ExternalVolumeTracker::new(0.50, false);
         let t0 = Instant::now();
-        let a = tracker.on_sample(t0, 0.50, true, false);
+        let a = tracker.on_sample(t0, 0.50, true, EndpointMode::RelativeRestore);
         assert!(a.toggle_mute);
         assert!(a.restore_mute);
     }

@@ -1196,6 +1196,7 @@ pub fn output_thread_main(
     stop: Arc<AtomicBool>,
     events: crossbeam_channel::Sender<EngineEvent>,
     master_gain: Arc<AtomicU32>,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
 ) {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         run_output(&device_id, &ctl, &taps, mode, latency, &stop, &master_gain)
@@ -1212,6 +1213,9 @@ pub fn output_thread_main(
                 id: device_id,
                 error: Some(e),
             });
+            if let Some(cb) = wake {
+                cb();
+            }
         }
     }
 }

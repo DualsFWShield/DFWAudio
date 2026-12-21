@@ -1,7 +1,11 @@
 //! Icône de l'application (64×64 anti-aliasée), partagée entre la fenêtre et
 //! la zone de notification.
 
+use std::sync::OnceLock;
+
 pub const SIZE: u32 = 64;
+
+static CACHED_RGBA: OnceLock<Vec<u8>> = OnceLock::new();
 
 fn rounded_rect_contains(
     x: f32,
@@ -65,8 +69,7 @@ fn sample_logo(u: f32, v: f32) -> [f32; 4] {
     px
 }
 
-/// Pixels RGBA non prémultipliés, `SIZE × SIZE × 4` octets, ligne par ligne.
-pub fn rgba() -> Vec<u8> {
+fn render_rgba() -> Vec<u8> {
     let size = SIZE;
     let ss = 3u32;
     let mut rgba = vec![0u8; (size * size * 4) as usize];
@@ -96,4 +99,14 @@ pub fn rgba() -> Vec<u8> {
         }
     }
     rgba
+}
+
+/// Slice RGBA statique mis en cache (sans allocation ni copie après le 1er appel).
+pub fn rgba_slice() -> &'static [u8] {
+    CACHED_RGBA.get_or_init(render_rgba).as_slice()
+}
+
+/// Pixels RGBA non prémultipliés, `SIZE × SIZE × 4` octets, ligne par ligne.
+pub fn rgba() -> Vec<u8> {
+    rgba_slice().to_vec()
 }

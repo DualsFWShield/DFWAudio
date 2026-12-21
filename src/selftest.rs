@@ -376,6 +376,7 @@ pub fn run_app_capture_helper(target_pid: u32, out_id: &str, result_path: &std::
                 stop_o,
                 tx,
                 master,
+                None,
             );
         });
 
