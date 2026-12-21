@@ -1,11 +1,9 @@
-//! Capture WASAPI : micro / entrée virtuelle, loopback d'une sortie, ou
-//! « Tout le PC » (audio de toutes les applications, sauf DFW Audio Router
-//! lui-même, afin que sa propre sortie ne soit jamais recapturée en boucle).
-//! Le signal capté est ramené en 48 kHz stéréo puis poussé dans le `Hub`.
+//! Capture WASAPI live : micro / entrée virtuelle, loopback d'une sortie,
+//! « Tout le PC » (excluant DFW Audio Router), ou capture d'une application
+//! individuelle (incluant son arbre de processus).
+//! Le signal capté est ramené en 48 kHz stéréo puis poussé dans son `Hub`.
 
-use super::devices::{
-    default_render_endpoint, default_render_id, endpoint_name, open_device,
-};
+use super::devices::{default_render_endpoint, default_render_id, endpoint_name, open_device};
 use super::format::{decode_stereo_frame, parse_wave_format, stereo_48k, AudioFormat, SampleFormat};
 use super::output::LatencyMode;
 use super::ComGuard;
@@ -14,50 +12,64 @@ use crate::resample::StereoResampler;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::core::{w, HRESULT, Interface, Ref};
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, STILL_ACTIVE};
 use windows::Win32::Media::Audio::{
     ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation,
     IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl,
     IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
     AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
     AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-    AUDCLNT_STREAMFLAGS_LOOPBACK, AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
-    AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
-    VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+    AUDCLNT_STREAMFLAGS_LOOPBACK, AUDIOCLIENT_ACTIVATION_PARAMS,
+    AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
+    PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+    PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
 use windows::Win32::System::Threading::{
     AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, AvSetMmThreadPriority,
-    CreateEventW, WaitForSingleObject, AVRT_PRIORITY_HIGH,
+    CreateEventW, GetExitCodeProcess, OpenProcess, WaitForSingleObject, AVRT_PRIORITY_HIGH,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
-/// Source captée par l'entrée live.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Source captée par une route live.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CaptureTarget {
+    /// Tout le PC (ou toutes les applis non routées individuellement).
+    System,
+    /// Une application spécifique par nom d'exécutable (ex. `"discord.exe"`).
+    App {
+        exe_name: String,
+        display_name: String,
+    },
     /// Micro ou bus / câble virtuel.
     Input { device_id: String },
-    /// Loopback d'une sortie précise (ce que les applications jouent sur cette sortie).
+    /// Loopback d'une sortie précise.
     Loopback { device_id: String },
-    /// Tout le PC : audio de toutes les applications (jeux, navigateur,
-    /// Spotify…) rendu vers la sortie par défaut de Windows, en excluant
-    /// DFW Audio Router lui-même pour ne jamais recapturer sa propre sortie.
-    System,
 }
 
 impl CaptureTarget {
-    pub fn is_loopback(&self) -> bool {
-        !matches!(self, CaptureTarget::Input { .. })
+    pub fn route_id(&self) -> String {
+        match self {
+            CaptureTarget::System => "system".to_string(),
+            CaptureTarget::App { exe_name, .. } => format!("app:{}", exe_name.to_lowercase()),
+            CaptureTarget::Input { device_id } => format!("input:{device_id}"),
+            CaptureTarget::Loopback { device_id } => format!("loopback:{device_id}"),
+        }
     }
 
     pub fn is_system(&self) -> bool {
         matches!(self, CaptureTarget::System)
+    }
+
+    pub fn is_app(&self) -> bool {
+        matches!(self, CaptureTarget::App { .. })
     }
 
     pub fn device_id(&self) -> Option<&str> {
@@ -65,7 +77,7 @@ impl CaptureTarget {
             CaptureTarget::Input { device_id } | CaptureTarget::Loopback { device_id } => {
                 Some(device_id)
             }
-            CaptureTarget::System => None,
+            _ => None,
         }
     }
 }
@@ -90,20 +102,33 @@ impl Drop for MmcssGuard {
 
 fn boost_audio_thread() -> Option<MmcssGuard> {
     let mut index = 0u32;
-    let handle =
-        unsafe { AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut index) }.ok()?;
+    let handle = unsafe { AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut index) }.ok()?;
     let _ = unsafe { AvSetMmThreadPriority(handle, AVRT_PRIORITY_HIGH) };
     Some(MmcssGuard(handle))
 }
 
-/// Informations lisibles par l'interface après démarrage.
+fn is_process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+        return false;
+    };
+    let mut code = 0u32;
+    let ok = unsafe { GetExitCodeProcess(handle, &mut code) }.is_ok();
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    ok && code == STILL_ACTIVE.0 as u32
+}
+
+/// Informations lisibles par l'interface après démarrage d'un worker.
 #[derive(Clone, Debug)]
 pub struct CaptureInfo {
     pub format_label: String,
     pub buffer_ms: f32,
     pub is_loopback: bool,
     pub is_system: bool,
-    /// Nom du périphérique réellement capté (utile pour « Tout le PC »).
     pub device_name: String,
 }
 
@@ -120,7 +145,6 @@ impl Session {
     fn info(&self, is_loopback: bool, is_system: bool, device_name: String) -> CaptureInfo {
         CaptureInfo {
             format_label: self.fmt.label(),
-            // `buffer_frames` est exprimé au taux du périphérique, pas à 48 kHz.
             buffer_ms: self.buffer_frames as f32 * 1000.0 / self.fmt.sample_rate as f32,
             is_loopback,
             is_system,
@@ -137,7 +161,6 @@ fn wanted_buffer_ms(latency: LatencyMode) -> i64 {
     }
 }
 
-/// Complète un `IAudioClient` déjà initialisé avec sa capture événementielle.
 fn finish_session(client: IAudioClient, fmt: AudioFormat) -> Result<Session, String> {
     let buffer_frames = unsafe { client.GetBufferSize() }
         .map_err(|e| format!("taille de tampon d'entrée inconnue : {e}"))?;
@@ -160,8 +183,7 @@ fn finish_session(client: IAudioClient, fmt: AudioFormat) -> Result<Session, Str
     })
 }
 
-/// Ouvre une entrée ou le loopback d'une sortie précise.
-fn open_session(
+fn open_endpoint_session(
     enumerator: &IMMDeviceEnumerator,
     device_id: &str,
     is_loopback: bool,
@@ -202,15 +224,10 @@ fn open_session(
     finish_session(client, fmt)
 }
 
-// ---------------------------------------------------------------- capture par processus (« Tout le PC »)
+// ---------------------------------------------------------------- capture par processus
 
-/// Pointeur brut d'un `IAudioClient` dont la référence COM est transférée au
-/// thread de capture (les deux threads sont en appartement MTA ; l'objet
-/// renvoyé par `VirtualAudioDevice` est free-threaded en pratique).
 type Activated = Result<usize, String>;
 
-/// Reçoit le résultat de `ActivateAudioInterfaceAsync` (appelé sur un thread
-/// du pool système) et le transmet au thread de capture qui attend.
 #[windows::core::implement(IActivateAudioInterfaceCompletionHandler)]
 struct ActivationHandler {
     tx: Mutex<Option<mpsc::Sender<Activated>>>,
@@ -239,7 +256,6 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for ActivationHandler_Impl {
         })();
         if let Some(tx) = self.tx.lock().take() {
             if let Err(mpsc::SendError(Ok(ptr))) = tx.send(outcome) {
-                // Le thread de capture n'écoute plus : on relâche la référence.
                 drop(unsafe { IAudioClient::from_raw(ptr as *mut core::ffi::c_void) });
             }
         }
@@ -248,9 +264,8 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for ActivationHandler_Impl {
 }
 
 /// `PROPVARIANT` (VT_BLOB) écrit à la main : la projection `windows` de
-/// `PROPVARIANT` provoque une corruption du tas sur ce poste quand on renseigne
-/// à la fois `vt` et `blob` ; cette structure de 24 octets est le layout exact
-/// attendu par `ActivateAudioInterfaceAsync`.
+/// `PROPVARIANT` provoque une corruption du tas sur certains postes ; cette
+/// structure de 24 octets respecte exactement le layout ABI attendu.
 #[repr(C)]
 struct PropVariantBlob {
     vt: u16,
@@ -264,17 +279,20 @@ struct PropVariantBlob {
 
 const VT_BLOB_VALUE: u16 = 65;
 
-/// Active la capture « par processus » en excluant `exclude_pid` et ses
-/// enfants : tout ce que jouent les autres applications est capté, mais pas
-/// la sortie de DFW Audio Router. Windows 10 2004+ (Windows 11).
-fn activate_process_loopback(exclude_pid: u32) -> Result<IAudioClient, String> {
+/// Active la capture par processus :
+/// - `include = true`  : capte uniquement `target_pid` et ses enfants ;
+/// - `include = false` : capte tout le PC sauf `target_pid` et ses enfants.
+pub fn activate_process_loopback(target_pid: u32, include: bool) -> Result<IAudioClient, String> {
     let mut params = AUDIOCLIENT_ACTIVATION_PARAMS::default();
     params.ActivationType = AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK;
     params.Anonymous.ProcessLoopbackParams = AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
-        TargetProcessId: exclude_pid,
-        ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+        TargetProcessId: target_pid,
+        ProcessLoopbackMode: if include {
+            PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE
+        } else {
+            PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE
+        },
     };
-    // Le PROPVARIANT ne fait que pointer vers `params` le temps de l'appel.
     let pv = PropVariantBlob {
         vt: VT_BLOB_VALUE,
         reserved1: 0,
@@ -298,26 +316,20 @@ fn activate_process_loopback(exclude_pid: u32) -> Result<IAudioClient, String> {
             &handler,
         )
     }
-    .map_err(|e| format!("activation de la capture « Tout le PC » impossible : {e}"))?;
+    .map_err(|e| format!("activation de la capture par processus impossible : {e}"))?;
 
     let outcome = rx
         .recv_timeout(Duration::from_secs(5))
-        .map_err(|_| "activation de la capture « Tout le PC » : délai dépassé".to_string())?;
+        .map_err(|_| "activation de la capture par processus : délai dépassé".to_string())?;
     drop(operation);
     let ptr = outcome?;
-    // Sécurité : `ptr` provient de `IAudioClient::into_raw` dans le callback ;
-    // la référence COM nous appartient et est reconstruite ici une seule fois.
     let client = unsafe { IAudioClient::from_raw(ptr as *mut core::ffi::c_void) };
     drop(handler);
     Ok(client)
 }
 
-/// Ouvre la capture par processus excluant le processus courant.
-/// Le format doit être fourni explicitement (pas de `GetMixFormat` sur ce
-/// périphérique virtuel) : 48 kHz stéréo f32, comme le format interne.
-/// Windows convertit depuis le mix de la sortie par défaut (AUTOCONVERTPCM).
-fn open_process_loopback_session(_latency: LatencyMode) -> Result<Session, String> {
-    let client = activate_process_loopback(std::process::id())?;
+fn open_process_loopback_session(target_pid: u32, include: bool) -> Result<Session, String> {
+    let client = activate_process_loopback(target_pid, include)?;
     let wf = stereo_48k(SampleFormat::F32);
     let fmt = parse_wave_format(&wf)?;
 
@@ -325,7 +337,7 @@ fn open_process_loopback_session(_latency: LatencyMode) -> Result<Session, Strin
         | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
         | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM;
     let init = unsafe { client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 0, 0, &wf, None) };
-    init.map_err(|e| format!("initialisation de la capture « Tout le PC » impossible : {e}"))?;
+    init.map_err(|e| format!("initialisation de la capture par processus impossible : {e}"))?;
 
     finish_session(client, fmt)
 }
@@ -335,19 +347,17 @@ fn open_process_loopback_session(_latency: LatencyMode) -> Result<Session, Strin
 enum SessionEnd {
     Stopped,
     DefaultChanged,
+    ProcessExited,
 }
 
-/// Lit les paquets d'une session ouverte jusqu'à `stop`. Si `probe_default`
-/// contient l'identifiant de la sortie par défaut suivie, s'arrête proprement
-/// dès que ce défaut change.
 #[allow(clippy::too_many_arguments)]
 fn stream_session(
     enumerator: &IMMDeviceEnumerator,
     mut session: Session,
     probe_default: Option<&str>,
+    watch_pid: Option<u32>,
     info: CaptureInfo,
     hub: &Arc<Hub>,
-    gain_db: &Arc<AtomicU32>,
     stop: &Arc<AtomicBool>,
     info_slot: &Arc<Mutex<Option<CaptureInfo>>>,
 ) -> Result<SessionEnd, String> {
@@ -364,7 +374,7 @@ fn stream_session(
 
     let result = (|| -> Result<(), String> {
         unsafe { session.client.Start() }
-            .map_err(|e| format!("démarrage de l'entrée impossible : {e}"))?;
+            .map_err(|e| format!("démarrage de la capture impossible : {e}"))?;
         while !stop.load(Ordering::Acquire) {
             let _ = unsafe { WaitForSingleObject(session.event.0, 25) };
             if stop.load(Ordering::Acquire) {
@@ -384,7 +394,7 @@ fn stream_session(
                         .capture
                         .GetBuffer(&mut data, &mut frames, &mut flags, None, None)
                 }
-                .map_err(|e| format!("GetBuffer (entrée) impossible : {e}"))?;
+                .map_err(|e| format!("GetBuffer (capture) impossible : {e}"))?;
 
                 decoded.clear();
                 if frames > 0 {
@@ -399,28 +409,26 @@ fn stream_session(
                 }
                 let flags_copy = flags;
                 unsafe { session.capture.ReleaseBuffer(frames) }
-                    .map_err(|e| format!("ReleaseBuffer (entrée) impossible : {e}"))?;
+                    .map_err(|e| format!("ReleaseBuffer (capture) impossible : {e}"))?;
 
                 if flags_copy & (AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32) != 0 {
                     session.resampler.reset();
                 }
 
-                let db = f32::from_bits(gain_db.load(Ordering::Relaxed));
-                let gain = 10f32.powf(db / 20.0);
-                for f in decoded.iter_mut() {
-                    f[0] *= gain;
-                    f[1] *= gain;
-                }
                 resampled.clear();
                 session.resampler.process(&decoded, &mut resampled);
                 hub.write_frames(&resampled);
             }
 
-            // « Tout le PC » : vérifie régulièrement que la sortie par défaut
-            // n'a pas changé (casque branché, réglage Windows modifié…).
-            if let Some(followed) = probe_default {
-                if last_check.elapsed() >= Duration::from_millis(900) {
-                    last_check = Instant::now();
+            if last_check.elapsed() >= Duration::from_millis(900) {
+                last_check = Instant::now();
+                if let Some(pid) = watch_pid {
+                    if !is_process_alive(pid) {
+                        end = SessionEnd::ProcessExited;
+                        break;
+                    }
+                }
+                if let Some(followed) = probe_default {
                     if let Some(current) = default_render_id(enumerator) {
                         if current != followed {
                             end = SessionEnd::DefaultChanged;
@@ -437,43 +445,84 @@ fn stream_session(
     result.map(|()| end)
 }
 
-/// Capture un endpoint jusqu'à `stop`. Si `follow_default` est vrai, s'arrête
-/// proprement dès que la sortie par défaut de Windows change.
-#[allow(clippy::too_many_arguments)]
-fn run_endpoint(
-    enumerator: &IMMDeviceEnumerator,
-    device_id: &str,
-    is_loopback: bool,
-    follow_default: bool,
-    system: bool,
-    latency: LatencyMode,
-    hub: &Arc<Hub>,
-    gain_db: &Arc<AtomicU32>,
-    stop: &Arc<AtomicBool>,
-    info_slot: &Arc<Mutex<Option<CaptureInfo>>>,
-) -> Result<SessionEnd, String> {
-    let session = open_session(enumerator, device_id, is_loopback, latency)?;
-    let device_name = endpoint_name(enumerator, device_id)
-        .unwrap_or_else(|| "Sortie par défaut".to_string());
-    let info = session.info(is_loopback, system, device_name);
-    stream_session(
-        enumerator,
-        session,
-        follow_default.then_some(device_id),
-        info,
-        hub,
-        gain_db,
-        stop,
-        info_slot,
-    )
+fn pause_before_restart(stop: &Arc<AtomicBool>) -> bool {
+    for _ in 0..15 {
+        if stop.load(Ordering::Acquire) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
 }
 
-/// Exécute la capture jusqu'à `stop`. `gain_db` est relu à chaque paquet.
-pub fn run_capture(
-    target: &CaptureTarget,
+/// Capture une entrée physique/virtuelle ou le loopback d'une sortie précise.
+pub fn run_endpoint_capture(
+    device_id: &str,
+    is_loopback: bool,
     latency: LatencyMode,
     hub: &Arc<Hub>,
-    gain_db: &Arc<AtomicU32>,
+    stop: &Arc<AtomicBool>,
+    info_slot: &Arc<Mutex<Option<CaptureInfo>>>,
+) -> Result<(), String> {
+    let _com = ComGuard::new();
+    let _mmcss = boost_audio_thread();
+    let enumerator: IMMDeviceEnumerator =
+        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+            .map_err(|e| format!("énumérateur WASAPI indisponible : {e}"))?;
+    let session = open_endpoint_session(&enumerator, device_id, is_loopback, latency)?;
+    let device_name =
+        endpoint_name(&enumerator, device_id).unwrap_or_else(|| "Périphérique audio".to_string());
+    let info = session.info(is_loopback, false, device_name);
+    stream_session(&enumerator, session, None, None, info, hub, stop, info_slot).map(|_| ())
+}
+
+/// Capture une application spécifique (arbre de processus inclus) jusqu'à `stop`
+/// ou fermeture du processus.
+pub fn run_app_capture(
+    pid: u32,
+    label: String,
+    hub: &Arc<Hub>,
+    stop: &Arc<AtomicBool>,
+    info_slot: &Arc<Mutex<Option<CaptureInfo>>>,
+) -> Result<(), String> {
+    let _com = ComGuard::new();
+    let _mmcss = boost_audio_thread();
+    if !is_process_alive(pid) {
+        return Ok(());
+    }
+    let enumerator: IMMDeviceEnumerator =
+        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+            .map_err(|e| format!("énumérateur WASAPI indisponible : {e}"))?;
+    let session = open_process_loopback_session(pid, true)?;
+    let info = session.info(true, false, label);
+    match stream_session(
+        &enumerator,
+        session,
+        None,
+        Some(pid),
+        info,
+        hub,
+        stop,
+        info_slot,
+    ) {
+        Ok(SessionEnd::Stopped) | Ok(SessionEnd::ProcessExited) | Ok(SessionEnd::DefaultChanged) => {
+            Ok(())
+        }
+        Err(e) => {
+            if !is_process_alive(pid) {
+                Ok(())
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
+/// Capture « Tout le PC » (excluant DFW Audio Router), en suivant automatiquement
+/// les changements de sortie par défaut. Repli sur le loopback classique si besoin.
+pub fn run_system_capture(
+    latency: LatencyMode,
+    hub: &Arc<Hub>,
     stop: &Arc<AtomicBool>,
     info_slot: &Arc<Mutex<Option<CaptureInfo>>>,
 ) -> Result<(), String> {
@@ -483,84 +532,60 @@ pub fn run_capture(
         unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
             .map_err(|e| format!("énumérateur WASAPI indisponible : {e}"))?;
 
-    match target {
-        CaptureTarget::Input { device_id } => {
-            run_endpoint(
-                &enumerator, device_id, false, false, false, latency, hub, gain_db, stop,
-                info_slot,
-            )
-            .map(|_| ())
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return Ok(());
         }
-        CaptureTarget::Loopback { device_id } => {
-            run_endpoint(
-                &enumerator, device_id, true, false, false, latency, hub, gain_db, stop,
-                info_slot,
-            )
-            .map(|_| ())
-        }
-        CaptureTarget::System => loop {
-            if stop.load(Ordering::Acquire) {
-                return Ok(());
-            }
-            let Some((device_id, default_name)) = default_render_endpoint(&enumerator) else {
-                return Err(
-                    "aucune sortie audio par défaut : activez un périphérique de lecture, puis relancez la capture « Tout le PC »."
-                        .into(),
-                );
-            };
+        let Some((device_id, default_name)) = default_render_endpoint(&enumerator) else {
+            return Err(
+                "aucune sortie audio par défaut : activez un périphérique de lecture, puis réessayez."
+                    .into(),
+            );
+        };
 
-            // 1) Capture par processus : toutes les applications sauf nous.
-            //    C'est ce qui évite que la sortie du routeur vers la sortie par
-            //    défaut (cas fréquent : enceinte + caisson) soit recapturée.
-            if let Ok(session) = open_process_loopback_session(latency) {
-                let info = session.info(true, true, default_name.clone());
-                match stream_session(
-                    &enumerator,
-                    session,
-                    Some(&device_id),
-                    info,
-                    hub,
-                    gain_db,
-                    stop,
-                    info_slot,
-                )? {
-                    SessionEnd::Stopped => return Ok(()),
-                    SessionEnd::DefaultChanged => {
-                        *info_slot.lock() = None;
-                        if pause_before_restart(stop) {
-                            return Ok(());
-                        }
-                        continue;
-                    }
-                }
-            }
-
-            // 2) Repli (Windows ancien ou refus) : loopback classique de la
-            //    sortie par défaut.
-            match run_endpoint(
-                &enumerator, &device_id, true, true, true, latency, hub, gain_db, stop,
+        if let Ok(session) = open_process_loopback_session(std::process::id(), false) {
+            let info = session.info(true, true, default_name.clone());
+            match stream_session(
+                &enumerator,
+                session,
+                Some(&device_id),
+                None,
+                info,
+                hub,
+                stop,
                 info_slot,
             )? {
-                SessionEnd::Stopped => return Ok(()),
+                SessionEnd::Stopped | SessionEnd::ProcessExited => return Ok(()),
                 SessionEnd::DefaultChanged => {
                     *info_slot.lock() = None;
                     if pause_before_restart(stop) {
                         return Ok(());
                     }
+                    continue;
                 }
             }
-        },
-    }
-}
-
-/// Laisse à Windows le temps de basculer sur le nouvel endpoint par défaut.
-/// Retourne `true` si l'arrêt a été demandé pendant l'attente.
-fn pause_before_restart(stop: &Arc<AtomicBool>) -> bool {
-    for _ in 0..15 {
-        if stop.load(Ordering::Acquire) {
-            return true;
         }
-        std::thread::sleep(Duration::from_millis(20));
+
+        // Repli loopback classique de la sortie par défaut.
+        let session = open_endpoint_session(&enumerator, &device_id, true, latency)?;
+        let info = session.info(true, true, default_name);
+        match stream_session(
+            &enumerator,
+            session,
+            Some(&device_id),
+            None,
+            info,
+            hub,
+            stop,
+            info_slot,
+        )? {
+            SessionEnd::Stopped | SessionEnd::ProcessExited => return Ok(()),
+            SessionEnd::DefaultChanged => {
+                *info_slot.lock() = None;
+                if pause_before_restart(stop) {
+                    return Ok(());
+                }
+            }
+        }
     }
-    false
 }

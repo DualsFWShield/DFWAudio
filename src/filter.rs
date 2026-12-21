@@ -1,33 +1,176 @@
 //! Filtres biquad (RBJ Audio EQ Cookbook) et chaîne stéréo par sortie.
 //!
-//! La chaîne est : passe-haut -> EQ 3 bandes -> passe-bas.
+//! La chaîne est : passe-haut (12/24 dB/oct) -> EQ 5 bandes -> passe-bas (12/24 dB/oct).
 //! Les coefficients sont recalculés uniquement lorsque les réglages changent.
 
+use serde::{Deserialize, Serialize};
 use std::f32::consts::PI;
 
 pub const INTERNAL_SR: u32 = 48_000;
 pub const HPF_MIN_HZ: f32 = 20.0;
 pub const HPF_MAX_HZ: f32 = 2_000.0;
-pub const LPF_MIN_HZ: f32 = 2_000.0;
+pub const LPF_MIN_HZ: f32 = 20.0;
 pub const LPF_MAX_HZ: f32 = 20_000.0;
 pub const EQ_MIN_DB: f32 = -12.0;
 pub const EQ_MAX_DB: f32 = 12.0;
-pub const LOW_SHELF_HZ: f32 = 120.0;
-pub const MID_PEAK_HZ: f32 = 1_000.0;
-pub const HIGH_SHELF_HZ: f32 = 8_000.0;
+pub const EQ_MIN_HZ: f32 = 20.0;
+pub const EQ_MAX_HZ: f32 = 20_000.0;
+pub const EQ_MIN_Q: f32 = 0.25;
+pub const EQ_MAX_Q: f32 = 10.0;
 pub const FILTER_Q: f32 = 0.707_106_77;
+pub const EQ_BANDS: usize = 5;
 
-/// Réglages DSP d'une sortie (indépendants du volume et de la polarité).
+pub const DEFAULT_BAND_FREQS: [f32; EQ_BANDS] = [80.0, 250.0, 1_000.0, 4_000.0, 10_000.0];
+pub const DEFAULT_BAND_QS: [f32; EQ_BANDS] = [FILTER_Q, 1.0, 1.0, 1.0, FILTER_Q];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilterSlope {
+    /// 12 dB/oct (1 étage biquad Butterworth).
+    #[default]
+    Db12,
+    /// 24 dB/oct (2 étages biquad Butterworth en cascade = Linkwitz-Riley LR4).
+    Db24,
+}
+
+impl FilterSlope {
+    pub fn label(self) -> &'static str {
+        match self {
+            FilterSlope::Db12 => "12 dB/oct",
+            FilterSlope::Db24 => "24 dB/oct",
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        if v == 1 {
+            FilterSlope::Db24
+        } else {
+            FilterSlope::Db12
+        }
+    }
+
+    pub fn to_u8(self) -> u8 {
+        match self {
+            FilterSlope::Db12 => 0,
+            FilterSlope::Db24 => 1,
+        }
+    }
+}
+
+/// Une bande d'égalisation paramétrique (bande 0 = low-shelf, 1..=3 = cloche, 4 = high-shelf).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EqBand {
+    pub freq_hz: f32,
+    pub gain_db: f32,
+    pub q: f32,
+}
+
+impl EqBand {
+    pub fn clamp(self) -> Self {
+        Self {
+            freq_hz: if self.freq_hz.is_finite() {
+                self.freq_hz.clamp(EQ_MIN_HZ, EQ_MAX_HZ)
+            } else {
+                1_000.0
+            },
+            gain_db: if self.gain_db.is_finite() {
+                self.gain_db.clamp(EQ_MIN_DB, EQ_MAX_DB)
+            } else {
+                0.0
+            },
+            q: if self.q.is_finite() {
+                self.q.clamp(EQ_MIN_Q, EQ_MAX_Q)
+            } else {
+                1.0
+            },
+        }
+    }
+}
+
+pub fn default_eq_bands() -> [EqBand; EQ_BANDS] {
+    [
+        EqBand {
+            freq_hz: DEFAULT_BAND_FREQS[0],
+            gain_db: 0.0,
+            q: DEFAULT_BAND_QS[0],
+        },
+        EqBand {
+            freq_hz: DEFAULT_BAND_FREQS[1],
+            gain_db: 0.0,
+            q: DEFAULT_BAND_QS[1],
+        },
+        EqBand {
+            freq_hz: DEFAULT_BAND_FREQS[2],
+            gain_db: 0.0,
+            q: DEFAULT_BAND_QS[2],
+        },
+        EqBand {
+            freq_hz: DEFAULT_BAND_FREQS[3],
+            gain_db: 0.0,
+            q: DEFAULT_BAND_QS[3],
+        },
+        EqBand {
+            freq_hz: DEFAULT_BAND_FREQS[4],
+            gain_db: 0.0,
+            q: DEFAULT_BAND_QS[4],
+        },
+    ]
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EqPreset {
+    Flat,
+    Subwoofer,
+    VoiceClarity,
+    BassBoost,
+    Night,
+    Cinema,
+}
+
+impl EqPreset {
+    pub const ALL: [EqPreset; 6] = [
+        EqPreset::Flat,
+        EqPreset::Subwoofer,
+        EqPreset::VoiceClarity,
+        EqPreset::BassBoost,
+        EqPreset::Night,
+        EqPreset::Cinema,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            EqPreset::Flat => "À plat",
+            EqPreset::Subwoofer => "Caisson",
+            EqPreset::VoiceClarity => "Voix claire",
+            EqPreset::BassBoost => "Basses",
+            EqPreset::Night => "Nuit",
+            EqPreset::Cinema => "Cinéma",
+        }
+    }
+
+    pub fn gains(self) -> [f32; EQ_BANDS] {
+        match self {
+            EqPreset::Flat => [0.0, 0.0, 0.0, 0.0, 0.0],
+            EqPreset::Subwoofer => [3.5, 0.0, -3.0, -6.0, -6.0],
+            EqPreset::VoiceClarity => [-3.0, -1.0, 2.0, 3.5, 1.5],
+            EqPreset::BassBoost => [5.0, 2.5, 0.0, -0.5, 0.5],
+            EqPreset::Night => [-4.5, -1.0, 2.5, 2.0, -2.5],
+            EqPreset::Cinema => [4.0, 1.5, 0.0, 2.5, 3.0],
+        }
+    }
+}
+
+/// Réglages DSP d'une sortie (indépendants du volume, balance et polarité).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ChainParams {
     pub hpf_on: bool,
     pub hpf_hz: f32,
+    pub hpf_slope: FilterSlope,
     pub lpf_on: bool,
     pub lpf_hz: f32,
+    pub lpf_slope: FilterSlope,
     pub eq_on: bool,
-    pub low_gain_db: f32,
-    pub mid_gain_db: f32,
-    pub high_gain_db: f32,
+    pub bands: [EqBand; EQ_BANDS],
 }
 
 impl Default for ChainParams {
@@ -35,12 +178,12 @@ impl Default for ChainParams {
         Self {
             hpf_on: false,
             hpf_hz: 80.0,
+            hpf_slope: FilterSlope::Db12,
             lpf_on: false,
             lpf_hz: 16_000.0,
+            lpf_slope: FilterSlope::Db12,
             eq_on: true,
-            low_gain_db: 0.0,
-            mid_gain_db: 0.0,
-            high_gain_db: 0.0,
+            bands: default_eq_bands(),
         }
     }
 }
@@ -169,19 +312,39 @@ pub fn peaking(freq: f32, gain_db: f32, q: f32, sample_rate: f32) -> Coeffs {
     )
 }
 
+fn band_coeffs(idx: usize, band: EqBand, sample_rate: f32) -> Coeffs {
+    let b = band.clamp();
+    if b.gain_db.abs() < 1e-4 {
+        return Coeffs::IDENTITY;
+    }
+    match idx {
+        0 => low_shelf(b.freq_hz, b.gain_db, sample_rate),
+        4 => high_shelf(b.freq_hz, b.gain_db, sample_rate),
+        _ => peaking(b.freq_hz, b.gain_db, b.q, sample_rate),
+    }
+}
+
 /// Coefficients de la chaîne complète, utiles pour tracer la courbe de réponse.
 pub fn chain_coeffs(p: &ChainParams, sample_rate: f32) -> Vec<Coeffs> {
-    let mut out = Vec::with_capacity(5);
+    let mut out = Vec::with_capacity(9);
     if p.hpf_on {
-        out.push(highpass(p.hpf_hz, sample_rate, FILTER_Q));
+        let hp = highpass(p.hpf_hz.clamp(HPF_MIN_HZ, HPF_MAX_HZ), sample_rate, FILTER_Q);
+        out.push(hp);
+        if p.hpf_slope == FilterSlope::Db24 {
+            out.push(hp);
+        }
     }
     if p.eq_on {
-        out.push(low_shelf(LOW_SHELF_HZ, p.low_gain_db, sample_rate));
-        out.push(peaking(MID_PEAK_HZ, p.mid_gain_db, 1.0, sample_rate));
-        out.push(high_shelf(HIGH_SHELF_HZ, p.high_gain_db, sample_rate));
+        for (i, &band) in p.bands.iter().enumerate() {
+            out.push(band_coeffs(i, band, sample_rate));
+        }
     }
     if p.lpf_on {
-        out.push(lowpass(p.lpf_hz, sample_rate, FILTER_Q));
+        let lp = lowpass(p.lpf_hz.clamp(LPF_MIN_HZ, LPF_MAX_HZ), sample_rate, FILTER_Q);
+        out.push(lp);
+        if p.lpf_slope == FilterSlope::Db24 {
+            out.push(lp);
+        }
     }
     out
 }
@@ -230,7 +393,6 @@ impl Biquad {
             let out = c.b0 * v + self.z1[ch];
             let z1 = c.b1 * v - c.a1 * out + self.z2[ch];
             let z2 = c.b2 * v - c.a2 * out;
-            // Évite les dénormaux dans les queues de résonance.
             self.z1[ch] = if z1.abs() < 1e-20 { 0.0 } else { z1 };
             self.z2[ch] = if z2.abs() < 1e-20 { 0.0 } else { z2 };
             y[ch] = out;
@@ -242,11 +404,11 @@ impl Biquad {
 /// Chaîne de traitement stéréo à état, utilisée dans le thread audio d'une sortie.
 pub struct StereoChain {
     last: Option<ChainParams>,
-    hpf: Biquad,
-    low: Biquad,
-    mid: Biquad,
-    high: Biquad,
-    lpf: Biquad,
+    hpf1: Biquad,
+    hpf2: Biquad,
+    eq: [Biquad; EQ_BANDS],
+    lpf1: Biquad,
+    lpf2: Biquad,
 }
 
 impl Default for StereoChain {
@@ -259,69 +421,82 @@ impl StereoChain {
     pub fn new() -> Self {
         Self {
             last: None,
-            hpf: Biquad::new(Coeffs::IDENTITY),
-            low: Biquad::new(Coeffs::IDENTITY),
-            mid: Biquad::new(Coeffs::IDENTITY),
-            high: Biquad::new(Coeffs::IDENTITY),
-            lpf: Biquad::new(Coeffs::IDENTITY),
+            hpf1: Biquad::new(Coeffs::IDENTITY),
+            hpf2: Biquad::new(Coeffs::IDENTITY),
+            eq: [Biquad::new(Coeffs::IDENTITY); EQ_BANDS],
+            lpf1: Biquad::new(Coeffs::IDENTITY),
+            lpf2: Biquad::new(Coeffs::IDENTITY),
         }
     }
 
     /// Met à jour les coefficients si nécessaire. Retourne `true` si changé.
     pub fn update(&mut self, p: &ChainParams) -> bool {
+        let mut bands = p.bands;
+        for b in &mut bands {
+            *b = b.clamp();
+        }
         let p = ChainParams {
             hpf_hz: p.hpf_hz.clamp(HPF_MIN_HZ, HPF_MAX_HZ),
             lpf_hz: p.lpf_hz.clamp(LPF_MIN_HZ, LPF_MAX_HZ),
-            low_gain_db: p.low_gain_db.clamp(EQ_MIN_DB, EQ_MAX_DB),
-            mid_gain_db: p.mid_gain_db.clamp(EQ_MIN_DB, EQ_MAX_DB),
-            high_gain_db: p.high_gain_db.clamp(EQ_MIN_DB, EQ_MAX_DB),
+            bands,
             ..*p
         };
         if self.last == Some(p) {
             return false;
         }
         let sr = INTERNAL_SR as f32;
-        self.hpf.set(if p.hpf_on {
-            highpass(p.hpf_hz, sr, FILTER_Q)
+        if p.hpf_on {
+            let hp = highpass(p.hpf_hz, sr, FILTER_Q);
+            self.hpf1.set(hp);
+            self.hpf2.set(if p.hpf_slope == FilterSlope::Db24 {
+                hp
+            } else {
+                Coeffs::IDENTITY
+            });
         } else {
-            Coeffs::IDENTITY
-        });
-        if p.eq_on {
-            self.low.set(low_shelf(LOW_SHELF_HZ, p.low_gain_db, sr));
-            self.mid.set(peaking(MID_PEAK_HZ, p.mid_gain_db, 1.0, sr));
-            self.high
-                .set(high_shelf(HIGH_SHELF_HZ, p.high_gain_db, sr));
-        } else {
-            self.low.set(Coeffs::IDENTITY);
-            self.mid.set(Coeffs::IDENTITY);
-            self.high.set(Coeffs::IDENTITY);
+            self.hpf1.set(Coeffs::IDENTITY);
+            self.hpf2.set(Coeffs::IDENTITY);
         }
-        self.lpf.set(if p.lpf_on {
-            lowpass(p.lpf_hz, sr, FILTER_Q)
+        if p.eq_on {
+            for i in 0..EQ_BANDS {
+                self.eq[i].set(band_coeffs(i, p.bands[i], sr));
+            }
         } else {
-            Coeffs::IDENTITY
-        });
+            for i in 0..EQ_BANDS {
+                self.eq[i].set(Coeffs::IDENTITY);
+            }
+        }
+        if p.lpf_on {
+            let lp = lowpass(p.lpf_hz, sr, FILTER_Q);
+            self.lpf1.set(lp);
+            self.lpf2.set(if p.lpf_slope == FilterSlope::Db24 {
+                lp
+            } else {
+                Coeffs::IDENTITY
+            });
+        } else {
+            self.lpf1.set(Coeffs::IDENTITY);
+            self.lpf2.set(Coeffs::IDENTITY);
+        }
         self.last = Some(p);
         true
     }
 
     #[inline]
     pub fn process(&mut self, x: [f32; 2]) -> [f32; 2] {
-        let y = self.hpf.process(x);
-        let y = self.low.process(y);
-        let y = self.mid.process(y);
-        let y = self.high.process(y);
-        self.lpf.process(y)
+        let mut y = self.hpf1.process(x);
+        y = self.hpf2.process(y);
+        for bq in &mut self.eq {
+            y = bq.process(y);
+        }
+        y = self.lpf1.process(y);
+        self.lpf2.process(y)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn rms(samples: &[f32]) -> f32 {
-        (samples.iter().map(|s| s * s).sum::<f32>() / samples.len().max(1) as f32).sqrt()
-    }
 
     #[test]
     fn flat_chain_is_transparent() {
@@ -338,52 +513,55 @@ mod tests {
     }
 
     #[test]
-    fn low_shelf_boosts_lows_more_than_highs() {
-        let low = low_shelf(120.0, 9.0, 48_000.0);
-        let db_low = low.magnitude_db(50.0, 48_000.0);
-        let db_high = low.magnitude_db(5_000.0, 48_000.0);
-        assert!(db_low > 8.0, "db_low={db_low}");
-        assert!(db_high.abs() < 0.5, "db_high={db_high}");
+    fn lpf_works_down_to_subwoofer_frequencies() {
+        let mut p = ChainParams::default();
+        p.eq_on = false;
+        p.lpf_on = true;
+        p.lpf_hz = 80.0;
+        p.lpf_slope = FilterSlope::Db24;
+        let coeffs = chain_coeffs(&p, 48_000.0);
+        let pass: f32 = coeffs.iter().map(|c| c.magnitude_db(30.0, 48_000.0)).sum();
+        let cutoff: f32 = coeffs.iter().map(|c| c.magnitude_db(80.0, 48_000.0)).sum();
+        let stop: f32 = coeffs.iter().map(|c| c.magnitude_db(320.0, 48_000.0)).sum();
+        assert!(pass.abs() < 0.5, "pass={pass}");
+        assert!((cutoff + 6.0).abs() < 0.3, "cutoff={cutoff}");
+        assert!(stop < -40.0, "stop={stop}");
     }
 
     #[test]
-    fn lowpass_attenuates_high_frequency() {
-        let lp = lowpass(2_000.0, 48_000.0, FILTER_Q);
-        assert!(lp.magnitude_db(100.0, 48_000.0).abs() < 0.2);
-        assert!(lp.magnitude_db(8_000.0, 48_000.0) < -20.0);
+    fn slope_24_is_twice_as_steep_as_12() {
+        let mut p12 = ChainParams::default();
+        p12.eq_on = false;
+        p12.hpf_on = true;
+        p12.hpf_hz = 200.0;
+        p12.hpf_slope = FilterSlope::Db12;
+        let mut p24 = p12;
+        p24.hpf_slope = FilterSlope::Db24;
+
+        let db12: f32 = chain_coeffs(&p12, 48_000.0)
+            .iter()
+            .map(|c| c.magnitude_db(50.0, 48_000.0))
+            .sum();
+        let db24: f32 = chain_coeffs(&p24, 48_000.0)
+            .iter()
+            .map(|c| c.magnitude_db(50.0, 48_000.0))
+            .sum();
+        assert!((db24 - db12 * 2.0).abs() < 0.2, "db12={db12} db24={db24}");
     }
 
     #[test]
-    fn highpass_attenuates_low_frequency() {
-        let hp = highpass(500.0, 48_000.0, FILTER_Q);
-        assert!(hp.magnitude_db(20_000.0, 48_000.0).abs() < 0.2);
-        assert!(hp.magnitude_db(50.0, 48_000.0) < -30.0);
-    }
-
-    #[test]
-    fn peak_filter_boosts_center_only() {
-        let pk = peaking(1_000.0, 6.0, 1.0, 48_000.0);
-        assert!((pk.magnitude_db(1_000.0, 48_000.0) - 6.0).abs() < 0.05);
-        assert!(pk.magnitude_db(20_000.0, 48_000.0).abs() < 0.3);
-    }
-
-    #[test]
-    fn biquad_matches_expected_gain_on_sine() {
-        let c = low_shelf(120.0, 6.0, 48_000.0);
-        let mut bq = Biquad::new(c);
-        let mut out_peak = 0.0f32;
-        let n = 48_000;
-        for i in 0..n {
-            let x = (2.0 * PI * 50.0 * i as f32 / 48_000.0).sin();
-            let y = bq.process([x, x]);
-            if i > n / 2 {
-                out_peak = out_peak.max(y[0].abs());
-            }
-        }
-        let expected = 10f32.powf(c.magnitude_db(50.0, 48_000.0) / 20.0);
-        assert!((out_peak - expected).abs() < 0.05, "peak={out_peak} expected={expected}");
-        // Sanity : le filtre ne diverge pas.
-        assert!(out_peak.is_finite());
+    fn five_band_eq_boosts_expected_frequency() {
+        let mut p = ChainParams::default();
+        p.bands[2] = EqBand {
+            freq_hz: 1_500.0,
+            gain_db: 6.0,
+            q: 2.0,
+        };
+        let db_at: f32 = chain_coeffs(&p, 48_000.0)
+            .iter()
+            .map(|c| c.magnitude_db(1_500.0, 48_000.0))
+            .sum();
+        assert!((db_at - 6.0).abs() < 0.1, "db_at={db_at}");
     }
 
     #[test]
@@ -397,7 +575,7 @@ mod tests {
     }
 
     #[test]
-    fn rms_helper_sanity() {
-        assert!((rms(&[1.0, -1.0, 1.0, -1.0]) - 1.0).abs() < 1e-6);
+    fn lpf_min_hz_is_20() {
+        assert_eq!(LPF_MIN_HZ, 20.0);
     }
 }

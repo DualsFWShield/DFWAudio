@@ -1,15 +1,11 @@
 name: Build et release
 
-# À chaque push sur main (ou master) : build, tests, puis publication d'une
-# release avec l'exécutable. Un tag « v* » publié donne une release portant
-# ce tag. Le workflow peut aussi être lancé à la main depuis l'onglet Actions.
 on:
   push:
     branches: [main, master]
     tags: ["v*"]
   workflow_dispatch:
 
-# Une seule publication à la fois par branche ou tag.
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
@@ -19,7 +15,7 @@ permissions:
 
 jobs:
   build-and-release:
-    name: Build Windows et release
+    name: Build Windows, installeur et release
     runs-on: windows-latest
 
     steps:
@@ -37,23 +33,12 @@ jobs:
           key: windows-release
 
       - name: Tests unitaires
-        # L'autotest audio réel (--self-test) exige des câbles virtuels
-        # installés sur la machine : il n'est pas exécuté sur le runner.
         run: cargo test --lib --locked
 
       - name: Build release
         run: cargo build --release --locked
 
-      - name: Vérifier l'exécutable
-        shell: pwsh
-        run: |
-          $exe = "target/release/dfw-audio.exe"
-          if (-not (Test-Path $exe)) { throw "Exécutable introuvable : $exe" }
-          $mb = [math]::Round((Get-Item $exe).Length / 1MB, 2)
-          Write-Host "dfw-audio.exe : $mb Mo"
-          if ($mb -lt 1) { throw "Exécutable suspect (trop petit) : $mb Mo" }
-
-      - name: Déterminer le nom de la release
+      - name: Déterminer la version et le nom de la release
         id: meta
         shell: pwsh
         run: |
@@ -64,7 +49,6 @@ jobs:
             $tag = "${{ github.ref_name }}"
             $name = "DFW Audio Router $tag"
           } else {
-            # Un tag unique par build : v0.1.0-build.42
             $tag = "v$version-build.${{ github.run_number }}"
             $name = "DFW Audio Router v$version (build ${{ github.run_number }})"
           }
@@ -72,6 +56,36 @@ jobs:
           "name=$name" >> $env:GITHUB_OUTPUT
           "version=$version" >> $env:GITHUB_OUTPUT
           Write-Host "Release : $name (tag $tag)"
+
+      - name: Vérifier l'exécutable
+        shell: pwsh
+        run: |
+          $exe = "target/release/dfw-audio.exe"
+          if (-not (Test-Path $exe)) { throw "Exécutable introuvable : $exe" }
+          $mb = [math]::Round((Get-Item $exe).Length / 1MB, 2)
+          Write-Host "dfw-audio.exe : $mb Mo"
+          if ($mb -lt 1) { throw "Exécutable suspect (trop petit) : $mb Mo" }
+
+      - name: Construire l'installeur Windows (Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source }
+          }
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          if (-not (Test-Path $iscc)) { throw "ISCC.exe introuvable après installation" }
+          $version = "${{ steps.meta.outputs.version }}"
+          & $iscc "/DMyAppVersion=$version" "installer\dfw-audio.iss"
+          if ($LASTEXITCODE -ne 0) { throw "Compilation Inno Setup échouée ($LASTEXITCODE)" }
+          $setup = "target/installer/DFW-Audio-Router-Setup-$version.exe"
+          if (-not (Test-Path $setup)) { throw "Installeur introuvable : $setup" }
+          $mb = [math]::Round((Get-Item $setup).Length / 1MB, 2)
+          Write-Host "Installeur : $setup ($mb Mo)"
 
       - name: Publier la release
         uses: softprops/action-gh-release@v3
@@ -81,10 +95,18 @@ jobs:
           target_commitish: ${{ github.sha }}
           generate_release_notes: true
           fail_on_unmatched_files: true
-          files: target/release/dfw-audio.exe
+          files: |
+            target/installer/DFW-Audio-Router-Setup-${{ steps.meta.outputs.version }}.exe
+            target/release/dfw-audio.exe
           body: |
-            Exécutable Windows 11 x64 autonome : téléchargez `dfw-audio.exe` ci-dessous et lancez-le. Aucune installation ni droits administrateur requis.
+            ### Installation recommandée (Windows 11 x64)
+            Téléchargez et lancez **`DFW-Audio-Router-Setup-${{ steps.meta.outputs.version }}.exe`** (sans droits administrateur : raccourci Menu Démarrer, désinstalleur propre, option démarrage réduit avec Windows).
 
-            - Réglages sauvegardés automatiquement dans `%APPDATA%\DFWAudioRouter\settings.json`
-            - « Démarrer avec Windows » dans la colonne de gauche
-            - Capture « Tout le PC » (jeux, navigateur, Spotify…) dans Entrée live
+            ### Version portable
+            Téléchargez simplement `dfw-audio.exe`.
+
+            - Routage live multi-sorties et **par application individuelle** (Discord, Spotify, navigateur, jeux…)
+            - **Isolation anti-écho** intégrée pour éviter toute double lecture
+            - Volume master sur **courbe perceptive** (`x^2,4`) suivi par les touches du clavier
+            - **EQ 5 bandes** paramétriques, **passe-bas & passe-haut 20 Hz – 20 kHz** (12 / 24 dB/oct LR4), balance, mono, limiteur doux, générateur de test
+            - **Profils** (sauvegarde, chargement, import/export JSON), reconnexion automatique hotplug et raccourci global `Ctrl+Alt+M`

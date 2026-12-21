@@ -1,11 +1,16 @@
-//! Lecture / écriture des formats WAVEFORMATEX de WASAPI.
+//! Lecture / écriture des formats WAVEFORMATEX / WAVEFORMATEXTENSIBLE de WASAPI.
 
 use std::ptr;
+use windows::core::GUID;
 use windows::Win32::Media::Audio::{WAVEFORMATEX, WAVEFORMATEXTENSIBLE};
 
 pub const WAVE_FORMAT_PCM: u16 = 1;
 pub const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
 pub const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
+
+const KSDATAFORMAT_SUBTYPE_PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
+const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID =
+    GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SampleFormat {
@@ -41,16 +46,58 @@ pub struct AudioFormat {
     pub channels: u16,
     pub block_align: u16,
     pub format: SampleFormat,
+    /// Profondeur du conteneur (`wBitsPerSample`, ex. 32 pour du 24-in-32).
     pub bits: u16,
+    /// Profondeur réelle des échantillons (`wValidBitsPerSample`, ex. 24 pour du 24-in-32).
+    pub valid_bits: u16,
 }
 
 impl AudioFormat {
     pub fn label(&self) -> String {
+        let depth = if self.format == SampleFormat::F32 {
+            "32 bits float".to_string()
+        } else {
+            format!("{} bits", self.valid_bits)
+        };
         format!(
             "{} kHz · {} · {} can.",
             format_khz(self.sample_rate),
-            self.format.label(),
+            depth,
             self.channels
+        )
+    }
+
+    /// Libellé lisible de la qualité (ex. `"24 bits · 96 kHz"` ou `"32 bits float · 192 kHz"`).
+    pub fn quality_label(&self) -> String {
+        let depth = if self.format == SampleFormat::F32 {
+            "32 bits float".to_string()
+        } else {
+            format!("{} bits", self.valid_bits)
+        };
+        let base = format!("{} · {} kHz", depth, format_khz(self.sample_rate));
+        if self.channels != 2 {
+            format!("{base} · {} can.", self.channels)
+        } else {
+            base
+        }
+    }
+
+    /// Libellé compact (ex. `"24b · 96 kHz"` ou `"32f · 192 kHz"`).
+    pub fn compact_quality(&self) -> String {
+        let tag = if self.format == SampleFormat::F32 {
+            "32f".to_string()
+        } else {
+            format!("{}b", self.valid_bits)
+        };
+        format!("{tag} · {} kHz", format_khz(self.sample_rate))
+    }
+
+    /// Clé de comparaison pour classer les formats par qualité (fréquence, bits valides, float).
+    pub fn quality_rank(&self) -> (u32, u16, u8) {
+        (
+            self.sample_rate,
+            self.valid_bits,
+            (self.format == SampleFormat::F32) as u8,
         )
     }
 }
@@ -59,7 +106,7 @@ pub fn format_khz(rate: u32) -> String {
     if rate % 1000 == 0 {
         format!("{}", rate / 1000)
     } else {
-        format!("{:.1}", rate as f32 / 1000.0)
+        format!("{:.1}", rate as f32 / 1000.0).replace('.', ",")
     }
 }
 
@@ -74,13 +121,17 @@ pub fn parse_wave_format(ptr: *const WAVEFORMATEX) -> Result<AudioFormat, String
     }
     let tag = wf.wFormatTag;
     let bits = wf.wBitsPerSample;
+    let mut valid_bits = bits;
     let mut is_float = tag == WAVE_FORMAT_IEEE_FLOAT;
     let mut is_pcm = tag == WAVE_FORMAT_PCM;
 
     if tag == WAVE_FORMAT_EXTENSIBLE && wf.cbSize >= 22 {
         let ext = unsafe { ptr::read_unaligned(ptr as *const WAVEFORMATEXTENSIBLE) };
+        let vb = unsafe { ext.Samples.wValidBitsPerSample };
+        if vb > 0 && vb <= bits {
+            valid_bits = vb;
+        }
         let g = ext.SubFormat;
-        // KSDATAFORMAT_SUBTYPE_IEEE_FLOAT / _PCM : Data1 = 3 / 1.
         if g.data1 == 3 && g.data2 == 0 && g.data3 == 0x0010 {
             is_float = true;
             is_pcm = false;
@@ -99,14 +150,18 @@ pub fn parse_wave_format(ptr: *const WAVEFORMATEX) -> Result<AudioFormat, String
     } else if is_pcm && bits == 24 {
         SampleFormat::I24
     } else if is_pcm && bits == 32 {
-        SampleFormat::I32
+        if valid_bits == 24 {
+            SampleFormat::I24
+        } else {
+            SampleFormat::I32
+        }
     } else {
         return Err(format!(
             "format audio non pris en charge (tag 0x{tag:04X}, {bits} bits)"
         ));
     };
 
-    let min_align = wf.nChannels as usize * format.bytes();
+    let min_align = wf.nChannels as usize * (bits as usize / 8).max(1);
     let block_align = if wf.nBlockAlign as usize >= min_align {
         wf.nBlockAlign
     } else {
@@ -119,26 +174,66 @@ pub fn parse_wave_format(ptr: *const WAVEFORMATEX) -> Result<AudioFormat, String
         block_align,
         format,
         bits,
+        valid_bits,
     })
 }
 
-/// Construit un WAVEFORMATEX stéréo 48 kHz, float32 ou PCM 16 bits.
-/// Utilisé pour le mode partagé (avec conversion automatique Windows) et
-/// pour négocier le mode exclusif.
-pub fn stereo_48k(format: SampleFormat) -> WAVEFORMATEX {
-    let (tag, bits) = match format {
-        SampleFormat::F32 => (WAVE_FORMAT_IEEE_FLOAT, 32u16),
-        _ => (WAVE_FORMAT_PCM, 16u16),
+/// Construit un `WAVEFORMATEXTENSIBLE` (utile pour sonder les capacités réelles d'un périphérique).
+pub fn extensible_format(
+    sample_rate: u32,
+    channels: u16,
+    valid_bits: u16,
+    container_bits: u16,
+    is_float: bool,
+) -> WAVEFORMATEXTENSIBLE {
+    let block_align = channels * (container_bits / 8);
+    let mut wf = WAVEFORMATEXTENSIBLE::default();
+    wf.Format = WAVEFORMATEX {
+        wFormatTag: WAVE_FORMAT_EXTENSIBLE,
+        nChannels: channels,
+        nSamplesPerSec: sample_rate,
+        nAvgBytesPerSec: sample_rate * block_align as u32,
+        nBlockAlign: block_align,
+        wBitsPerSample: container_bits,
+        cbSize: 22,
     };
-    let block_align = 2 * (bits / 8);
+    wf.Samples.wValidBitsPerSample = valid_bits;
+    wf.dwChannelMask = match channels {
+        1 => 0x4,
+        2 => 0x3,
+        _ => 0,
+    };
+    wf.SubFormat = if is_float {
+        KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
+    } else {
+        KSDATAFORMAT_SUBTYPE_PCM
+    };
+    wf
+}
+
+/// Construit un `WAVEFORMATEX` simple (repli lors des sondes `IsFormatSupported`).
+pub fn pcm_simple(sample_rate: u32, channels: u16, bits: u16, is_float: bool) -> WAVEFORMATEX {
+    let block_align = channels * (bits / 8);
     WAVEFORMATEX {
-        wFormatTag: tag,
-        nChannels: 2,
-        nSamplesPerSec: 48_000,
-        nAvgBytesPerSec: 48_000 * block_align as u32,
+        wFormatTag: if is_float {
+            WAVE_FORMAT_IEEE_FLOAT
+        } else {
+            WAVE_FORMAT_PCM
+        },
+        nChannels: channels,
+        nSamplesPerSec: sample_rate,
+        nAvgBytesPerSec: sample_rate * block_align as u32,
         nBlockAlign: block_align,
         wBitsPerSample: bits,
         cbSize: 0,
+    }
+}
+
+/// Construit un WAVEFORMATEX stéréo 48 kHz, float32 ou PCM 16 bits.
+pub fn stereo_48k(format: SampleFormat) -> WAVEFORMATEX {
+    match format {
+        SampleFormat::F32 => pcm_simple(48_000, 2, 32, true),
+        _ => pcm_simple(48_000, 2, 16, false),
     }
 }
 
@@ -155,20 +250,23 @@ pub unsafe fn decode_stereo_frame(
     let channels = fmt.channels as usize;
     let stride = fmt.block_align as usize;
     let row = base.add(frame * stride);
+    let sample_bytes = (fmt.bits as usize / 8).max(fmt.format.bytes());
     let sample_at = |ch: usize| -> f32 {
-        let p = row.add(ch * fmt.format.bytes());
-        match fmt.format {
-            SampleFormat::F32 => ptr::read_unaligned(p as *const f32),
-            SampleFormat::I16 => ptr::read_unaligned(p as *const i16) as f32 / 32768.0,
-            SampleFormat::I24 => {
+        let p = row.add(ch * sample_bytes);
+        match (fmt.format, fmt.bits) {
+            (SampleFormat::F32, _) => ptr::read_unaligned(p as *const f32),
+            (SampleFormat::I16, _) => ptr::read_unaligned(p as *const i16) as f32 / 32768.0,
+            (SampleFormat::I24, 32) | (SampleFormat::I32, _) => {
+                ptr::read_unaligned(p as *const i32) as f32 / 2_147_483_648.0
+            }
+            (SampleFormat::I24, _) => {
                 let b0 = *p as i32;
                 let b1 = *p.add(1) as i32;
                 let b2 = *p.add(2) as i32;
                 let v = b0 | (b1 << 8) | (b2 << 16);
-                let v = (v << 8) >> 8; // extension de signe 24 -> 32 bits
+                let v = (v << 8) >> 8;
                 v as f32 / 8_388_608.0
             }
-            SampleFormat::I32 => ptr::read_unaligned(p as *const i32) as f32 / 2_147_483_648.0,
         }
     };
     if channels == 1 {
@@ -217,6 +315,7 @@ mod tests {
         assert_eq!(f.sample_rate, 48_000);
         assert_eq!(f.channels, 2);
         assert_eq!(f.block_align, 8);
+        assert_eq!(f.valid_bits, 32);
     }
 
     #[test]
@@ -225,6 +324,19 @@ mod tests {
         let f = parse_wave_format(&wf as *const WAVEFORMATEX).unwrap();
         assert_eq!(f.format, SampleFormat::I16);
         assert_eq!(f.block_align, 4);
+        assert_eq!(f.valid_bits, 16);
+    }
+
+    #[test]
+    fn parses_extensible_24_in_32() {
+        let ext = extensible_format(96_000, 2, 24, 32, false);
+        let f = parse_wave_format(&ext as *const WAVEFORMATEXTENSIBLE as *const WAVEFORMATEX)
+            .unwrap();
+        assert_eq!(f.sample_rate, 96_000);
+        assert_eq!(f.bits, 32);
+        assert_eq!(f.valid_bits, 24);
+        assert_eq!(f.quality_label(), "24 bits · 96 kHz");
+        assert_eq!(f.compact_quality(), "24b · 96 kHz");
     }
 
     #[test]
@@ -235,12 +347,13 @@ mod tests {
             block_align: 3,
             format: SampleFormat::I24,
             bits: 24,
+            valid_bits: 24,
         };
-        let raw: [u8; 3] = [0x00, 0x00, 0x80]; // -8388608
+        let raw: [u8; 3] = [0x00, 0x00, 0x80];
         let (l, r) = unsafe { decode_stereo_frame(raw.as_ptr(), 0, &fmt) };
         assert!((l + 1.0).abs() < 1e-6);
         assert_eq!(l, r);
-        let raw2: [u8; 3] = [0x00, 0x00, 0x40]; // +4194304 = 0.5
+        let raw2: [u8; 3] = [0x00, 0x00, 0x40];
         let (l2, _) = unsafe { decode_stereo_frame(raw2.as_ptr(), 0, &fmt) };
         assert!((l2 - 0.5).abs() < 1e-6);
     }
@@ -256,6 +369,7 @@ mod tests {
             block_align: 8,
             format: SampleFormat::F32,
             bits: 32,
+            valid_bits: 32,
         };
         let (l, r) = unsafe { decode_stereo_frame(raw.as_ptr(), 1, &fmt) };
         assert!((l - 0.0).abs() < 1e-6);

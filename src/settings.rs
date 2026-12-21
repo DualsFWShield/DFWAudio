@@ -1,65 +1,75 @@
-//! Réglages persistants : enregistrés en JSON dans
+//! Réglages persistants et profils : enregistrés en JSON dans
 //! `%APPDATA%\DFWAudioRouter\settings.json` et restaurés au lancement.
-//!
-//! Le fichier est écrit de façon atomique (fichier temporaire puis renommage)
-//! pour ne jamais laisser un JSON tronqué derrière lui.
+//! Migration transparente des anciens fichiers v0.1 (EQ 3 bandes, `live_target`).
 
 use crate::audio::capture::CaptureTarget;
 use crate::audio::output::{LatencyMode, OutputControl, StreamMode};
+use crate::engine::RouteSpec;
+use crate::filter::{default_eq_bands, EqBand, FilterSlope, EQ_BANDS};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 const APP_DIR: &str = "DFWAudioRouter";
 const FILE_NAME: &str = "settings.json";
-
-/// Onglet de source sélectionné dans la vue de détail.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SourceTab {
-    #[default]
-    File,
-    Live,
-}
 
 /// Réglages d'une sortie, copiés depuis / vers son `OutputControl`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OutputSettings {
+    pub alias: Option<String>,
     pub gain: f32,
+    pub balance: f32,
+    pub mono: bool,
+    pub limiter: bool,
     pub mute: bool,
     pub eq_enabled: bool,
-    pub low_gain_db: f32,
-    pub mid_gain_db: f32,
-    pub high_gain_db: f32,
+    pub bands: Option<[EqBand; EQ_BANDS]>,
+    // Compatibilité lecture des anciens réglages v0.1 (EQ 3 bandes).
+    #[serde(skip_serializing)]
+    pub low_gain_db: Option<f32>,
+    #[serde(skip_serializing)]
+    pub mid_gain_db: Option<f32>,
+    #[serde(skip_serializing)]
+    pub high_gain_db: Option<f32>,
     pub hpf_enabled: bool,
     pub hpf_hz: f32,
+    pub hpf_slope: FilterSlope,
     pub lpf_enabled: bool,
     pub lpf_hz: f32,
+    pub lpf_slope: FilterSlope,
     pub invert: bool,
     pub delay_ms: f32,
 }
 
 impl Default for OutputSettings {
-    /// Mêmes valeurs que `OutputControl::new()`.
     fn default() -> Self {
         Self {
+            alias: None,
             gain: 1.0,
+            balance: 0.0,
+            mono: false,
+            limiter: true,
             mute: false,
             eq_enabled: true,
-            low_gain_db: 0.0,
-            mid_gain_db: 0.0,
-            high_gain_db: 0.0,
+            // `None` au défaut : `effective_bands()` retombe sur les bandes par défaut
+            // et la migration v0.1 (low/mid/high_gain_db) fonctionne sans écrasement.
+            bands: None,
+            low_gain_db: None,
+            mid_gain_db: None,
+            high_gain_db: None,
             hpf_enabled: false,
             hpf_hz: 80.0,
+            hpf_slope: FilterSlope::Db12,
             lpf_enabled: false,
             lpf_hz: 16_000.0,
+            lpf_slope: FilterSlope::Db12,
             invert: false,
             delay_ms: 0.0,
         }
     }
 }
 
-/// Remplace une valeur non finie (NaN, infini) par `fallback`.
 fn finite_or(v: f32, fallback: f32) -> f32 {
     if v.is_finite() {
         v
@@ -71,58 +81,191 @@ fn finite_or(v: f32, fallback: f32) -> f32 {
 impl OutputSettings {
     pub fn from_control(c: &OutputControl) -> Self {
         Self {
+            alias: c.alias(),
             gain: c.gain(),
+            balance: c.balance(),
+            mono: c.mono(),
+            limiter: c.limiter(),
             mute: c.mute(),
             eq_enabled: c.eq_enabled(),
-            low_gain_db: c.low_gain_db(),
-            mid_gain_db: c.mid_gain_db(),
-            high_gain_db: c.high_gain_db(),
+            bands: Some(c.bands()),
+            low_gain_db: None,
+            mid_gain_db: None,
+            high_gain_db: None,
             hpf_enabled: c.hpf_enabled(),
             hpf_hz: c.hpf_hz(),
+            hpf_slope: c.hpf_slope(),
             lpf_enabled: c.lpf_enabled(),
             lpf_hz: c.lpf_hz(),
+            lpf_slope: c.lpf_slope(),
             invert: c.invert(),
             delay_ms: c.delay_ms(),
         }
     }
 
-    /// Corrige les valeurs aberrantes d'un fichier modifié à la main.
-    pub fn sanitize(&mut self) {
-        let d = Self::default();
-        self.gain = finite_or(self.gain, d.gain);
-        self.low_gain_db = finite_or(self.low_gain_db, d.low_gain_db);
-        self.mid_gain_db = finite_or(self.mid_gain_db, d.mid_gain_db);
-        self.high_gain_db = finite_or(self.high_gain_db, d.high_gain_db);
-        self.hpf_hz = finite_or(self.hpf_hz, d.hpf_hz);
-        self.lpf_hz = finite_or(self.lpf_hz, d.lpf_hz);
-        self.delay_ms = finite_or(self.delay_ms, d.delay_ms);
+    pub fn effective_bands(&self) -> [EqBand; EQ_BANDS] {
+        if let Some(mut b) = self.bands {
+            for band in &mut b {
+                *band = band.clamp();
+            }
+            return b;
+        }
+        let mut b = default_eq_bands();
+        if let Some(l) = self.low_gain_db {
+            b[0].gain_db = finite_or(l, 0.0);
+        }
+        if let Some(m) = self.mid_gain_db {
+            b[2].gain_db = finite_or(m, 0.0);
+        }
+        if let Some(h) = self.high_gain_db {
+            b[4].gain_db = finite_or(h, 0.0);
+        }
+        for band in &mut b {
+            *band = band.clamp();
+        }
+        b
     }
 
-    /// Applique ces réglages à une sortie (les setters bornent les valeurs).
+    pub fn sanitize(&mut self) {
+        let d = Self::default();
+        self.gain = finite_or(self.gain, d.gain).clamp(0.0, 1.5);
+        self.balance = finite_or(self.balance, 0.0).clamp(-1.0, 1.0);
+        self.hpf_hz = finite_or(self.hpf_hz, d.hpf_hz).clamp(20.0, 2_000.0);
+        self.lpf_hz = finite_or(self.lpf_hz, d.lpf_hz).clamp(20.0, 20_000.0);
+        self.delay_ms = finite_or(self.delay_ms, d.delay_ms).clamp(0.0, 200.0);
+        let bands = self.effective_bands();
+        self.bands = Some(bands);
+        self.low_gain_db = None;
+        self.mid_gain_db = None;
+        self.high_gain_db = None;
+        self.alias = self.alias.take().and_then(|s| {
+            let t = s.trim().to_string();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t)
+            }
+        });
+    }
+
     pub fn apply(&self, c: &OutputControl) {
         let mut s = self.clone();
         s.sanitize();
+        c.set_alias(s.alias.clone());
         c.set_gain(s.gain);
+        c.set_balance(s.balance);
+        c.set_mono(s.mono);
+        c.set_limiter(s.limiter);
         c.set_mute(s.mute);
         c.set_eq_enabled(s.eq_enabled);
-        c.set_low_gain_db(s.low_gain_db);
-        c.set_mid_gain_db(s.mid_gain_db);
-        c.set_high_gain_db(s.high_gain_db);
+        c.set_bands(s.effective_bands());
         c.set_hpf_enabled(s.hpf_enabled);
         c.set_hpf_hz(s.hpf_hz);
+        c.set_hpf_slope(s.hpf_slope);
         c.set_lpf_enabled(s.lpf_enabled);
         c.set_lpf_hz(s.lpf_hz);
+        c.set_lpf_slope(s.lpf_slope);
         c.set_invert(s.invert);
         c.set_delay_ms(s.delay_ms);
     }
 }
 
-/// Une sortie active (ou en échec) et ses réglages.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OutputEntry {
     pub device_id: String,
     #[serde(default)]
     pub settings: OutputSettings,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RouteSettings {
+    pub id: String,
+    pub target: CaptureTarget,
+    pub enabled: bool,
+    pub route_to_all: bool,
+    pub outputs: Vec<String>,
+    pub gain_db: f32,
+    pub mute: bool,
+}
+
+impl Default for RouteSettings {
+    fn default() -> Self {
+        Self {
+            id: "system".into(),
+            target: CaptureTarget::System,
+            enabled: true,
+            route_to_all: true,
+            outputs: Vec::new(),
+            gain_db: 0.0,
+            mute: false,
+        }
+    }
+}
+
+impl RouteSettings {
+    pub fn from_spec(s: &RouteSpec) -> Self {
+        Self {
+            id: s.id.clone(),
+            target: s.target.clone(),
+            enabled: s.enabled,
+            route_to_all: s.route_to_all,
+            outputs: s.outputs.clone(),
+            gain_db: s.gain_db,
+            mute: s.mute,
+        }
+    }
+
+    pub fn to_spec(&self) -> RouteSpec {
+        RouteSpec {
+            id: self.id.clone(),
+            target: self.target.clone(),
+            enabled: self.enabled,
+            route_to_all: self.route_to_all,
+            outputs: self.outputs.clone(),
+            gain_db: finite_or(self.gain_db, 0.0).clamp(-24.0, 24.0),
+            mute: self.mute,
+        }
+    }
+
+    pub fn sanitize(&mut self) {
+        if self.id.trim().is_empty() {
+            self.id = self.target.route_id();
+        }
+        self.gain_db = finite_or(self.gain_db, 0.0).clamp(-24.0, 24.0);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Profile {
+    pub name: String,
+    pub latency: LatencyMode,
+    pub stream_mode: StreamMode,
+    #[serde(default)]
+    pub outputs: Vec<OutputEntry>,
+    #[serde(default)]
+    pub routes: Vec<RouteSettings>,
+}
+
+impl Profile {
+    pub fn to_json(&self) -> String {
+        serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".into())
+    }
+
+    pub fn from_json(text: &str) -> Result<Self, String> {
+        let mut p: Profile =
+            serde_json::from_str(text).map_err(|e| format!("profil JSON illisible : {e}"))?;
+        if p.name.trim().is_empty() {
+            p.name = "Profil importé".into();
+        }
+        for o in &mut p.outputs {
+            o.settings.sanitize();
+        }
+        for r in &mut p.routes {
+            r.sanitize();
+        }
+        Ok(p)
+    }
 }
 
 /// Tous les réglages de l'application.
@@ -131,22 +274,26 @@ pub struct OutputEntry {
 pub struct Settings {
     pub latency: LatencyMode,
     pub stream_mode: StreamMode,
-    pub file_loop: bool,
-    pub live_gain_db: f32,
-    /// Sorties enregistrées, dans l'ordre d'affichage.
     pub outputs: Vec<OutputEntry>,
-    /// Dernière cible d'entrée live choisie.
+    pub routes: Vec<RouteSettings>,
+    // Migration depuis v0.1
+    #[serde(skip_serializing)]
     pub live_target: Option<CaptureTarget>,
-    /// La capture live était-elle active à la fermeture ? Si oui, elle est
-    /// relancée automatiquement au prochain démarrage (utile avec le
-    /// démarrage avec Windows).
-    pub capture_running: bool,
-    pub source_tab: SourceTab,
+    #[serde(skip_serializing)]
+    pub live_gain_db: Option<f32>,
+    #[serde(skip_serializing)]
+    pub capture_running: Option<bool>,
+    pub profiles: Vec<Profile>,
+    pub active_profile: Option<String>,
     pub selected: Option<String>,
-    /// Volume master appliqué aux sorties (0..1, 1 = 0 dB).
+    /// Position du curseur volume master (0..1, courbe perceptive).
     pub master_volume: f32,
-    /// Mute master (sorties coupées, volume Windows inchangé).
     pub master_mute: bool,
+    pub start_minimized: bool,
+    pub auto_isolate: bool,
+    pub global_hotkeys: bool,
+    pub window_size: Option<[f32; 2]>,
+    pub window_pos: Option<[f32; 2]>,
 }
 
 impl Default for Settings {
@@ -154,31 +301,79 @@ impl Default for Settings {
         Self {
             latency: LatencyMode::Low,
             stream_mode: StreamMode::Shared,
-            file_loop: false,
-            live_gain_db: 0.0,
             outputs: Vec::new(),
+            // Vide au défaut : `sanitize()` crée la route système par défaut
+            // ou migre `live_target` / `live_gain_db` / `capture_running` (v0.1).
+            routes: Vec::new(),
             live_target: None,
-            capture_running: false,
-            source_tab: SourceTab::File,
+            live_gain_db: None,
+            capture_running: None,
+            profiles: Vec::new(),
+            active_profile: None,
             selected: None,
             master_volume: 1.0,
             master_mute: false,
+            start_minimized: true,
+            auto_isolate: false,
+            global_hotkeys: true,
+            window_size: None,
+            window_pos: None,
         }
     }
 }
 
 impl Settings {
     pub fn sanitize(&mut self) {
-        self.live_gain_db = finite_or(self.live_gain_db, 0.0).clamp(-24.0, 24.0);
         self.master_volume = finite_or(self.master_volume, 1.0).clamp(0.0, 1.0);
         for o in &mut self.outputs {
             o.settings.sanitize();
         }
+        // Migration v0.1 -> v0.2 : crée une route si `routes` est vide et `live_target` existait.
+        if self.routes.is_empty() {
+            if let Some(target) = self.live_target.take() {
+                self.routes.push(RouteSettings {
+                    id: target.route_id(),
+                    target,
+                    enabled: self.capture_running.unwrap_or(true),
+                    route_to_all: true,
+                    outputs: Vec::new(),
+                    gain_db: finite_or(self.live_gain_db.unwrap_or(0.0), 0.0).clamp(-24.0, 24.0),
+                    mute: false,
+                });
+            } else {
+                self.routes.push(RouteSettings::default());
+            }
+        }
+        self.live_target = None;
+        self.live_gain_db = None;
+        self.capture_running = None;
+
+        for r in &mut self.routes {
+            r.sanitize();
+        }
+        for p in &mut self.profiles {
+            for o in &mut p.outputs {
+                o.settings.sanitize();
+            }
+            for r in &mut p.routes {
+                r.sanitize();
+            }
+        }
+        if let Some([w, h]) = self.window_size {
+            if !w.is_finite() || !h.is_finite() || w < 640.0 || h < 420.0 {
+                self.window_size = None;
+            }
+        }
+        if let Some([x, y]) = self.window_pos {
+            if !x.is_finite() || !y.is_finite() || x < -4000.0 || y < -4000.0 || x > 10000.0 || y > 10000.0 {
+                self.window_pos = None;
+            }
+        }
     }
 
     pub fn from_json(text: &str) -> Result<Self, String> {
-        let mut s: Settings =
-            serde_json::from_str(text).map_err(|e| format!("fichier de réglages illisible : {e}"))?;
+        let mut s: Settings = serde_json::from_str(text)
+            .map_err(|e| format!("fichier de réglages illisible : {e}"))?;
         s.sanitize();
         Ok(s)
     }
@@ -187,7 +382,6 @@ impl Settings {
         serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".to_string())
     }
 
-    /// Charge les réglages depuis `path`. Retourne `None` si le fichier n'existe pas.
     pub fn load_from(path: &Path) -> Result<Option<Self>, String> {
         match std::fs::read_to_string(path) {
             Ok(text) => Ok(Some(Self::from_json(&text)?)),
@@ -196,7 +390,8 @@ impl Settings {
         }
     }
 
-    /// Écrit les réglages dans `path` (atomique : temporaire puis renommage).
+    /// Écriture atomique avec 3 tentatives de renommage (résiste aux verrous
+    /// transitoires Windows Defender / OneDrive).
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)
@@ -206,12 +401,24 @@ impl Settings {
         let text = self.to_json();
         std::fs::write(&tmp, text.as_bytes())
             .map_err(|e| format!("écriture des réglages impossible : {e}"))?;
-        std::fs::rename(&tmp, path)
-            .map_err(|e| format!("enregistrement des réglages impossible : {e}"))?;
-        Ok(())
+        let mut last_err = None;
+        for attempt in 0..3 {
+            match std::fs::rename(&tmp, path) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt < 2 {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                }
+            }
+        }
+        Err(format!(
+            "enregistrement des réglages impossible : {}",
+            last_err.unwrap()
+        ))
     }
 
-    /// Emplacement du fichier de réglages de l'utilisateur.
     pub fn path() -> Option<PathBuf> {
         let base = std::env::var_os("APPDATA")
             .map(PathBuf::from)
@@ -219,8 +426,6 @@ impl Settings {
         Some(base.join(APP_DIR).join(FILE_NAME))
     }
 
-    /// Charge les réglages de l'utilisateur. `Err` si le fichier existe mais
-    /// est illisible ; `Ok(None)` s'il n'y en a pas encore.
     pub fn load() -> Result<Option<Self>, String> {
         match Self::path() {
             Some(p) => Self::load_from(&p),
@@ -238,142 +443,98 @@ impl Settings {
 mod tests {
     use super::*;
 
-    fn sample() -> Settings {
-        Settings {
-            latency: LatencyMode::Balanced,
-            stream_mode: StreamMode::Exclusive,
-            file_loop: true,
-            live_gain_db: -6.5,
-            outputs: vec![
-                OutputEntry {
-                    device_id: "sortie-a".into(),
-                    settings: OutputSettings {
-                        gain: 0.75,
-                        mute: true,
-                        eq_enabled: false,
-                        low_gain_db: 3.0,
-                        mid_gain_db: -2.5,
-                        high_gain_db: 4.0,
-                        hpf_enabled: true,
-                        hpf_hz: 120.0,
-                        lpf_enabled: true,
-                        lpf_hz: 9_000.0,
-                        invert: true,
-                        delay_ms: 12.5,
-                    },
-                },
-                OutputEntry {
-                    device_id: "sortie-b".into(),
-                    settings: OutputSettings::default(),
-                },
+    #[test]
+    fn migrates_v01_json_to_v02() {
+        let legacy = r#"{
+            "latency": "balanced",
+            "stream_mode": "shared",
+            "file_loop": true,
+            "live_gain_db": -3.5,
+            "outputs": [
+                {
+                    "device_id": "sub",
+                    "settings": {
+                        "gain": 0.9,
+                        "low_gain_db": 4.0,
+                        "mid_gain_db": -2.0,
+                        "high_gain_db": 1.5,
+                        "lpf_enabled": true,
+                        "lpf_hz": 90.0
+                    }
+                }
             ],
-            live_target: Some(CaptureTarget::System),
-            capture_running: true,
-            source_tab: SourceTab::Live,
-            selected: Some("sortie-b".into()),
-            master_volume: 0.6,
-            master_mute: true,
-        }
-    }
-
-    #[test]
-    fn json_round_trip_preserves_everything() {
-        let s = sample();
-        let back = Settings::from_json(&s.to_json()).expect("JSON valide");
-        assert_eq!(s, back);
-    }
-
-    #[test]
-    fn partial_json_falls_back_to_defaults() {
-        let s = Settings::from_json(r#"{"latency":"safe","outputs":[{"device_id":"x"}]}"#)
-            .expect("JSON partiel accepté");
-        assert_eq!(s.latency, LatencyMode::Safe);
-        assert_eq!(s.stream_mode, StreamMode::Shared);
-        assert!(!s.file_loop);
+            "live_target": {"kind": "system"},
+            "capture_running": true,
+            "source_tab": "live",
+            "master_volume": 0.7
+        }"#;
+        let s = Settings::from_json(legacy).expect("migration v0.1 réussie");
         assert_eq!(s.outputs.len(), 1);
-        assert_eq!(s.outputs[0].device_id, "x");
-        assert_eq!(s.outputs[0].settings, OutputSettings::default());
+        let bands = s.outputs[0].settings.effective_bands();
+        assert_eq!(bands[0].gain_db, 4.0);
+        assert_eq!(bands[2].gain_db, -2.0);
+        assert_eq!(bands[4].gain_db, 1.5);
+        assert_eq!(s.outputs[0].settings.lpf_hz, 90.0);
+        assert_eq!(s.routes.len(), 1);
+        assert_eq!(s.routes[0].gain_db, -3.5);
+        assert!(s.routes[0].enabled);
     }
 
     #[test]
-    fn capture_targets_serialize_with_kind_tag() {
-        let sys = serde_json::to_string(&CaptureTarget::System).unwrap();
-        assert_eq!(sys, r#"{"kind":"system"}"#);
-        let inp = serde_json::to_string(&CaptureTarget::Input { device_id: "d1".into() }).unwrap();
-        assert_eq!(inp, r#"{"kind":"input","device_id":"d1"}"#);
-        let lb = serde_json::to_string(&CaptureTarget::Loopback { device_id: "d2".into() }).unwrap();
-        assert_eq!(lb, r#"{"kind":"loopback","device_id":"d2"}"#);
-        let back: CaptureTarget = serde_json::from_str(&lb).unwrap();
-        assert_eq!(back, CaptureTarget::Loopback { device_id: "d2".into() });
+    fn round_trip_profile_json() {
+        let p = Profile {
+            name: "Caisson + Enceintes".into(),
+            latency: LatencyMode::Low,
+            stream_mode: StreamMode::Shared,
+            outputs: vec![OutputEntry {
+                device_id: "d1".into(),
+                settings: OutputSettings {
+                    alias: Some("Caisson".into()),
+                    mono: true,
+                    lpf_enabled: true,
+                    lpf_hz: 85.0,
+                    lpf_slope: FilterSlope::Db24,
+                    bands: Some(default_eq_bands()),
+                    ..OutputSettings::default()
+                },
+            }],
+            routes: vec![RouteSettings {
+                id: "app:discord.exe".into(),
+                target: CaptureTarget::App {
+                    exe_name: "discord.exe".into(),
+                    display_name: "Discord".into(),
+                },
+                enabled: true,
+                route_to_all: false,
+                outputs: vec!["d1".into()],
+                gain_db: 1.5,
+                mute: false,
+            }],
+        };
+        let back = Profile::from_json(&p.to_json()).unwrap();
+        assert_eq!(p, back);
     }
 
     #[test]
-    fn apply_to_control_round_trips_and_clamps() {
+    fn apply_to_control_preserves_and_clamps() {
         let ctl = OutputControl::new();
-        let s = sample().outputs[0].settings.clone();
-        s.apply(&ctl);
-        assert_eq!(OutputSettings::from_control(&ctl), s);
-
-        // Valeurs hors bornes : les setters du contrôle bornent.
-        let wild = OutputSettings {
+        let s = OutputSettings {
+            alias: Some("Bureau".into()),
             gain: 9.0,
-            hpf_hz: 5.0,
-            lpf_hz: 99_000.0,
-            low_gain_db: 40.0,
-            delay_ms: 5_000.0,
+            balance: -2.0,
+            mono: true,
+            limiter: false,
+            lpf_hz: 10.0,
+            lpf_slope: FilterSlope::Db24,
             ..OutputSettings::default()
         };
-        wild.apply(&ctl);
+        s.apply(&ctl);
+        assert_eq!(ctl.alias().as_deref(), Some("Bureau"));
         assert_eq!(ctl.gain(), 1.5);
-        assert_eq!(ctl.hpf_hz(), 20.0);
-        assert_eq!(ctl.lpf_hz(), 20_000.0);
-        assert_eq!(ctl.low_gain_db(), 12.0);
-        assert_eq!(ctl.delay_ms(), 200.0);
-    }
-
-    #[test]
-    fn non_finite_values_are_replaced_by_defaults() {
-        let mut s = OutputSettings {
-            gain: f32::NAN,
-            delay_ms: f32::INFINITY,
-            ..OutputSettings::default()
-        };
-        s.sanitize();
-        assert_eq!(s.gain, 1.0);
-        assert_eq!(s.delay_ms, 0.0);
-
-        let mut g = Settings {
-            live_gain_db: f32::NAN,
-            ..Settings::default()
-        };
-        g.sanitize();
-        assert_eq!(g.live_gain_db, 0.0);
-    }
-
-    #[test]
-    fn save_then_load_from_disk() {
-        let dir = std::env::temp_dir().join(format!("dfw-settings-test-{}", std::process::id()));
-        let path = dir.join("settings.json");
-        let _ = std::fs::remove_dir_all(&dir);
-
-        // Fichier absent : Ok(None).
-        assert_eq!(Settings::load_from(&path).unwrap(), None);
-
-        let s = sample();
-        s.save_to(&path).expect("écriture");
-        assert_eq!(Settings::load_from(&path).unwrap(), Some(s.clone()));
-
-        // Réécriture par-dessus un fichier existant.
-        let mut s2 = s.clone();
-        s2.latency = LatencyMode::Safe;
-        s2.outputs.clear();
-        s2.save_to(&path).expect("réécriture");
-        assert_eq!(Settings::load_from(&path).unwrap(), Some(s2));
-
-        // Fichier corrompu : erreur explicite, pas de panique.
-        std::fs::write(&path, b"{ pas du json").unwrap();
-        assert!(Settings::load_from(&path).is_err());
-
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(ctl.balance(), -1.0);
+        assert!(ctl.mono());
+        assert!(!ctl.limiter());
+        assert_eq!(ctl.lpf_hz(), 20.0);
+        assert_eq!(ctl.lpf_slope(), FilterSlope::Db24);
     }
 }

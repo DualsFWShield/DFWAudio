@@ -25,6 +25,7 @@
 //! (sortie par défaut et filet de sécurité), donc un CPU quasi nul.
 
 use super::devices::default_render_endpoint;
+use super::volume::master_slider_to_gain;
 use super::ComGuard;
 use crossbeam_channel::{unbounded, Receiver, RecvTimeoutError, Sender};
 use parking_lot::Mutex;
@@ -60,18 +61,21 @@ struct Shared {
     available: AtomicBool,
     device_id: Mutex<String>,
     device_name: Mutex<String>,
-    /// Gain effectif (0 si muet, sinon `volume`) lu par les threads de sortie.
+    /// Gain effectif (0 si muet, sinon courbe perceptive de `volume`) lu par les threads de sortie.
     gain_sink: Arc<AtomicU32>,
+    /// `true` lorsque l'isolation anti-écho utilise une sortie physique mise en muet
+    /// (pour empêcher les touches de volume Windows de la dé-muter).
+    sink_force_muted: Arc<AtomicBool>,
 }
 
 impl Shared {
-    /// Publie le gain effectif vers le moteur audio.
+    /// Publie le gain effectif (courbe perceptive) vers le moteur audio.
     fn publish_gain(&self) {
         let volume = f32::from_bits(self.volume.load(Ordering::Relaxed)).clamp(0.0, 1.0);
         let effective = if self.mute.load(Ordering::Relaxed) {
             0.0
         } else {
-            volume
+            master_slider_to_gain(volume)
         };
         self.gain_sink
             .store(effective.to_bits(), Ordering::Relaxed);
@@ -125,6 +129,7 @@ impl MasterVolume {
             device_id: Mutex::new(String::new()),
             device_name: Mutex::new(String::new()),
             gain_sink,
+            sink_force_muted: Arc::new(AtomicBool::new(false)),
         });
         shared.publish_gain();
         let (tx, rx) = unbounded();
@@ -185,6 +190,12 @@ impl MasterVolume {
     /// Relance immédiatement une synchronisation avec la sortie par défaut.
     pub fn refresh(&self) {
         let _ = self.tx.send(Command::Refresh);
+    }
+
+    /// Drapeau partagé avec `IsolationManager` : `true` si la sortie par défaut
+    /// actuelle est une sortie physique secondaire forcée en muet.
+    pub fn sink_force_muted_flag(&self) -> Arc<AtomicBool> {
+        self.shared.sink_force_muted.clone()
     }
 }
 
@@ -302,9 +313,12 @@ fn worker(shared: Arc<Shared>, rx: Receiver<Command>, callback_tx: Sender<Comman
 fn sync_external(s: &Session, shared: &Shared) {
     let volume = unsafe { s.endpoint.GetMasterVolumeLevelScalar() };
     let mute = unsafe { s.endpoint.GetMute() };
+    let force_muted = shared.sink_force_muted.load(Ordering::Acquire);
+    let mut vol_changed = false;
     if let Ok(v) = volume {
         let delta = v - s.baseline_volume;
         if delta.abs() > 0.004 {
+            vol_changed = true;
             let current = f32::from_bits(shared.volume.load(Ordering::Relaxed));
             // Arrondi au millième pour éviter la dérive des flottants dans les
             // réglages enregistrés (ex. 0,96000004).
@@ -322,7 +336,20 @@ fn sync_external(s: &Session, shared: &Shared) {
     }
     if let Ok(m) = mute {
         let m = m.as_bool();
-        if m != s.baseline_mute {
+        if force_muted {
+            if !m {
+                // Si une touche Volume+/Volume- a dé-muté le sink secondaire,
+                // on le remet immédiatement en muet sans basculer le mute master.
+                if !vol_changed {
+                    let next = !shared.mute.load(Ordering::Relaxed);
+                    shared.mute.store(next, Ordering::Relaxed);
+                    shared.publish_gain();
+                }
+                unsafe {
+                    let _ = s.endpoint.SetMute(true, ptr::null());
+                }
+            }
+        } else if m != s.baseline_mute {
             let next = !shared.mute.load(Ordering::Relaxed);
             shared.mute.store(next, Ordering::Relaxed);
             shared.publish_gain();

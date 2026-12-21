@@ -1,15 +1,26 @@
-//! Énumération des endpoints audio Windows (sorties et entrées).
+//! Énumération des endpoints audio Windows : vrai nom d'appareil (sans le
+//! générique « Haut-parleurs »), format Windows configuré
+//! (`PKEY_AudioEngine_DeviceFormat`) et capacité maximale matérielle
+//! (`IsFormatSupported`).
 
-use super::format::{parse_wave_format, AudioFormat};
+use super::format::{
+    extensible_format, format_khz, parse_wave_format, pcm_simple, AudioFormat, SampleFormat,
+};
 use super::ComGuard;
+use std::collections::HashMap;
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+use windows::Win32::Devices::FunctionDiscovery::{
+    PKEY_DeviceInterface_FriendlyName, PKEY_Device_DeviceDesc, PKEY_Device_FriendlyName,
+};
+use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Media::Audio::{
-    eCapture, eConsole, eRender, IAudioClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
-    DEVICE_STATE_ACTIVE,
+    eCapture, eConsole, eRender, IAudioClient, IMMDevice, IMMDeviceEnumerator,
+    MMDeviceEnumerator, PKEY_AudioEngine_DeviceFormat, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+    AUDCLNT_SHAREMODE_EXCLUSIVE, DEVICE_STATE_ACTIVE,
 };
 use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL, STGM_READ};
+use windows::Win32::System::Variant::VT_BLOB;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Flow {
@@ -29,10 +40,24 @@ impl Flow {
 #[derive(Clone, Debug)]
 pub struct DeviceInfo {
     pub id: String,
+    /// Nom complet Windows (`PKEY_Device_FriendlyName`).
     pub name: String,
+    /// Vrai nom affiché dans l'UI (ex. `"Sound Blaster GS5"` au lieu de `"Haut-parleurs"`).
+    pub display_name: String,
+    /// Rôle générique éventuel (ex. `"Haut-parleurs"`, `"Casque"`).
+    pub role_name: Option<String>,
+    /// Nom du périphérique / adaptateur (ex. `"Sound Blaster GS5"`).
+    pub adapter_name: Option<String>,
     pub is_default: bool,
     pub is_virtual: bool,
+    /// Format réel configuré dans Windows (`PKEY_AudioEngine_DeviceFormat`, sinon `GetMixFormat`).
     pub format: Option<AudioFormat>,
+    /// Meilleur format supporté matériellement par le périphérique.
+    pub max_format: Option<AudioFormat>,
+    /// Fréquences supportées (triées croissantes, dédupliquées).
+    pub supported_rates: Vec<u32>,
+    /// Profondeurs de bits valides supportées (triées croissantes, dédupliquées).
+    pub supported_bits: Vec<u16>,
 }
 
 impl DeviceInfo {
@@ -42,24 +67,69 @@ impl DeviceInfo {
             .unwrap_or_else(|| "format inconnu".into())
     }
 
-    /// Nom court sans le suffixe entre parenthèses (souvent le pilote).
     pub fn short_name(&self) -> String {
-        let n = self.name.trim();
-        if let Some(pos) = n.rfind(" (") {
-            if n.ends_with(')') && pos > 0 {
-                return n[..pos].trim().to_string();
-            }
+        if !self.display_name.is_empty() {
+            self.display_name.clone()
+        } else {
+            self.name.clone()
         }
-        n.to_string()
     }
 
-    pub fn detail_name(&self) -> Option<String> {
-        let n = self.name.trim();
-        let pos = n.rfind(" (")?;
-        if n.ends_with(')') && pos > 0 {
-            Some(n[pos + 2..n.len() - 1].trim().to_string())
-        } else {
-            None
+    /// Résumé qualité détaillé (ex. `"24 bits · 48 kHz (max 24 bits · 96 kHz)"`).
+    pub fn quality_summary(&self) -> String {
+        match (self.format, self.max_format) {
+            (Some(cur), Some(max)) if max.quality_rank() > cur.quality_rank() => {
+                format!("{} (max {})", cur.quality_label(), max.quality_label())
+            }
+            (Some(cur), _) => cur.quality_label(),
+            (None, Some(max)) => format!("max {}", max.quality_label()),
+            (None, None) => "format inconnu".into(),
+        }
+    }
+
+    /// Résumé qualité compact (ex. `"24b · 48 kHz · max 24b/96 kHz"`).
+    pub fn compact_quality_summary(&self) -> String {
+        match (self.format, self.max_format) {
+            (Some(cur), Some(max)) if max.quality_rank() > cur.quality_rank() => {
+                let max_tag = if max.format == SampleFormat::F32 {
+                    "32f".to_string()
+                } else {
+                    format!("{}b", max.valid_bits)
+                };
+                format!(
+                    "{} · max {max_tag}/{} kHz",
+                    cur.compact_quality(),
+                    format_khz(max.sample_rate)
+                )
+            }
+            (Some(cur), _) => cur.compact_quality(),
+            (None, Some(max)) => max.compact_quality(),
+            (None, None) => "format inconnu".into(),
+        }
+    }
+
+    /// Liste lisible des formats supportés (ex. `"44,1 · 48 · 96 kHz · 16 / 24 bits"`).
+    pub fn supported_summary(&self) -> Option<String> {
+        if self.supported_rates.is_empty() && self.supported_bits.is_empty() {
+            return None;
+        }
+        let rates = self
+            .supported_rates
+            .iter()
+            .map(|r| format_khz(*r))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let bits = self
+            .supported_bits
+            .iter()
+            .map(|b| b.to_string())
+            .collect::<Vec<_>>()
+            .join(" / ");
+        match (!rates.is_empty(), !bits.is_empty()) {
+            (true, true) => Some(format!("{rates} kHz · {bits} bits")),
+            (true, false) => Some(format!("{rates} kHz")),
+            (false, true) => Some(format!("{bits} bits")),
+            _ => None,
         }
     }
 }
@@ -83,6 +153,103 @@ pub fn is_virtual_name(name: &str) -> bool {
     .any(|k| n.contains(k))
 }
 
+fn is_generic_role(s: &str) -> bool {
+    let n = s.trim().to_lowercase();
+    matches!(
+        n.as_str(),
+        "haut-parleurs"
+            | "haut-parleur"
+            | "speakers"
+            | "speaker"
+            | "casque"
+            | "headphones"
+            | "headset"
+            | "écouteurs"
+            | "casque pour téléphone"
+            | "headset earphone"
+            | "microphone"
+            | "micro"
+            | "ligne"
+            | "line out"
+            | "line in"
+            | "sortie numérique"
+            | "audio numérique"
+            | "digital output"
+            | "digital audio"
+            | "spdif"
+            | "realtek digital output"
+    )
+}
+
+fn split_friendly_name(name: &str) -> (String, Option<String>) {
+    let n = name.trim();
+    if let Some(pos) = n.rfind(" (") {
+        if n.ends_with(')') && pos > 0 {
+            let desc = n[..pos].trim().to_string();
+            let adapter = n[pos + 2..n.len() - 1].trim().to_string();
+            return (desc, (!adapter.is_empty()).then_some(adapter));
+        }
+    }
+    (n.to_string(), None)
+}
+
+/// Calcule les noms affichés sans préfixe générique (« Haut-parleurs ») et sans collision.
+pub fn compute_display_names(devices: &mut [DeviceInfo]) {
+    let mut adapter_counts: HashMap<String, usize> = HashMap::new();
+    for d in devices.iter() {
+        let parsed_adapter = d
+            .adapter_name
+            .clone()
+            .or_else(|| split_friendly_name(&d.name).1);
+        if let Some(a) = parsed_adapter {
+            *adapter_counts.entry(a.trim().to_lowercase()).or_insert(0) += 1;
+        }
+    }
+
+    for d in devices.iter_mut() {
+        let (fallback_desc, fallback_adapter) = split_friendly_name(&d.name);
+        let desc = d
+            .role_name
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(fallback_desc);
+        let adapter = d
+            .adapter_name
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or(fallback_adapter);
+
+        match adapter {
+            None => {
+                d.display_name = desc;
+                d.role_name = None;
+            }
+            Some(ref a) if a.eq_ignore_ascii_case(&desc) => {
+                d.display_name = desc;
+                d.role_name = None;
+            }
+            Some(ref a) if is_generic_role(&desc) => {
+                let count = adapter_counts
+                    .get(&a.trim().to_lowercase())
+                    .copied()
+                    .unwrap_or(1);
+                if count <= 1 {
+                    d.display_name = a.clone();
+                } else {
+                    d.display_name = format!("{a} · {desc}");
+                }
+                d.role_name = Some(desc);
+                d.adapter_name = Some(a.clone());
+            }
+            Some(a) => {
+                d.display_name = desc;
+                d.role_name = None;
+                d.adapter_name = Some(a);
+            }
+        }
+    }
+}
+
 fn pwstr_to_string(pw: PWSTR) -> String {
     let s = unsafe { pw.to_string() }.unwrap_or_default();
     unsafe { CoTaskMemFree(Some(pw.0 as _)) };
@@ -94,21 +261,43 @@ fn device_id(device: &IMMDevice) -> Option<String> {
     Some(pwstr_to_string(pw))
 }
 
-fn friendly_name(device: &IMMDevice) -> Option<String> {
+fn read_prop_string(device: &IMMDevice, key: &PROPERTYKEY) -> Option<String> {
     unsafe {
         let store = device.OpenPropertyStore(STGM_READ).ok()?;
-        let pv = store.GetValue(&PKEY_Device_FriendlyName).ok()?;
+        let pv = store.GetValue(key).ok()?;
         let pw = PropVariantToStringAlloc(&pv).ok()?;
         let s = pwstr_to_string(pw);
-        if s.trim().is_empty() {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
             None
         } else {
-            Some(s.trim().to_string())
+            Some(trimmed.to_string())
         }
     }
 }
 
-fn endpoint_format(device: &IMMDevice) -> Option<AudioFormat> {
+fn friendly_name(device: &IMMDevice) -> Option<String> {
+    read_prop_string(device, &PKEY_Device_FriendlyName)
+}
+
+/// Lit le format matériel réel configuré dans Windows (`PKEY_AudioEngine_DeviceFormat`).
+fn device_configured_format(device: &IMMDevice) -> Option<AudioFormat> {
+    unsafe {
+        let store = device.OpenPropertyStore(STGM_READ).ok()?;
+        let pv = store.GetValue(&PKEY_AudioEngine_DeviceFormat).ok()?;
+        if pv.Anonymous.Anonymous.vt != VT_BLOB {
+            return None;
+        }
+        let blob = &pv.Anonymous.Anonymous.Anonymous.blob;
+        if blob.pBlobData.is_null() || (blob.cbSize as usize) < std::mem::size_of::<WAVEFORMATEX>()
+        {
+            return None;
+        }
+        parse_wave_format(blob.pBlobData as *const WAVEFORMATEX).ok()
+    }
+}
+
+fn endpoint_mix_format(device: &IMMDevice) -> Option<AudioFormat> {
     unsafe {
         let client: IAudioClient = device.Activate(CLSCTX_ALL, None).ok()?;
         let ptr = client.GetMixFormat().ok()?;
@@ -116,6 +305,108 @@ fn endpoint_format(device: &IMMDevice) -> Option<AudioFormat> {
         CoTaskMemFree(Some(ptr as _));
         parsed
     }
+}
+
+/// Sonde en lecture seule les fréquences et profondeurs acceptées par le matériel.
+fn probe_device_capabilities(
+    device: &IMMDevice,
+    fallback: Option<AudioFormat>,
+) -> (Option<AudioFormat>, Vec<u32>, Vec<u16>) {
+    let channels = fallback
+        .map(|f| if f.channels == 1 { 1u16 } else { 2u16 })
+        .unwrap_or(2);
+    let mut rates: Vec<u32> = Vec::new();
+    let mut bits: Vec<u16> = Vec::new();
+    let mut best: Option<AudioFormat> = None;
+
+    if let Ok(client) = unsafe { device.Activate::<IAudioClient>(CLSCTX_ALL, None) } {
+        const RATES: [u32; 8] = [
+            384_000, 352_800, 192_000, 176_400, 96_000, 88_200, 48_000, 44_100,
+        ];
+        // (valid_bits, container_bits, is_float)
+        const DEPTHS: [(u16, u16, bool); 5] = [
+            (32, 32, true),
+            (32, 32, false),
+            (24, 32, false),
+            (24, 24, false),
+            (16, 16, false),
+        ];
+
+        for &rate in &RATES {
+            for &(vb, cb, is_float) in &DEPTHS {
+                let ext = extensible_format(rate, channels, vb, cb, is_float);
+                let mut ok = unsafe {
+                    client.IsFormatSupported(
+                        AUDCLNT_SHAREMODE_EXCLUSIVE,
+                        &ext as *const WAVEFORMATEXTENSIBLE as *const WAVEFORMATEX,
+                        None,
+                    )
+                }
+                .0 == 0;
+                if !ok && ((vb == 16 && cb == 16) || is_float || (vb == 32 && cb == 32)) {
+                    let simple = pcm_simple(rate, channels, cb, is_float);
+                    ok = unsafe {
+                        client.IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &simple, None)
+                    }
+                    .0 == 0;
+                }
+                if ok {
+                    if !rates.contains(&rate) {
+                        rates.push(rate);
+                    }
+                    if !bits.contains(&vb) {
+                        bits.push(vb);
+                    }
+                    let fmt = AudioFormat {
+                        sample_rate: rate,
+                        channels,
+                        block_align: channels * (cb / 8),
+                        format: if is_float {
+                            SampleFormat::F32
+                        } else if vb == 16 {
+                            SampleFormat::I16
+                        } else if vb == 24 {
+                            SampleFormat::I24
+                        } else {
+                            SampleFormat::I32
+                        },
+                        bits: cb,
+                        valid_bits: vb,
+                    };
+                    if best
+                        .map(|b| fmt.quality_rank() > b.quality_rank())
+                        .unwrap_or(true)
+                    {
+                        best = Some(fmt);
+                    }
+                }
+            }
+        }
+    }
+
+    if best.is_none() {
+        best = fallback;
+        if let Some(f) = fallback {
+            rates.push(f.sample_rate);
+            bits.push(f.valid_bits);
+        }
+    } else if let Some(f) = fallback {
+        if f.quality_rank() > best.unwrap().quality_rank() {
+            best = Some(f);
+        }
+        if !rates.contains(&f.sample_rate) {
+            rates.push(f.sample_rate);
+        }
+        if !bits.contains(&f.valid_bits) {
+            bits.push(f.valid_bits);
+        }
+    }
+
+    rates.sort_unstable();
+    rates.dedup();
+    bits.sort_unstable();
+    bits.dedup();
+    (best, rates, bits)
 }
 
 /// Liste les endpoints actifs pour le flux demandé, point par défaut en tête.
@@ -147,27 +438,38 @@ pub fn enumerate_devices(flow: Flow) -> Result<Vec<DeviceInfo>, String> {
             continue;
         };
         let name = friendly_name(&device).unwrap_or_else(|| "Périphérique audio sans nom".into());
+        let role_name = read_prop_string(&device, &PKEY_Device_DeviceDesc);
+        let adapter_name = read_prop_string(&device, &PKEY_DeviceInterface_FriendlyName);
         let is_default = default_id.as_deref() == Some(id.as_str());
         let is_virtual = is_virtual_name(&name);
-        let format = endpoint_format(&device);
+        let format = device_configured_format(&device).or_else(|| endpoint_mix_format(&device));
+        let (max_format, supported_rates, supported_bits) =
+            probe_device_capabilities(&device, format);
         out.push(DeviceInfo {
             id,
+            display_name: name.clone(),
             name,
+            role_name,
+            adapter_name,
             is_default,
             is_virtual,
             format,
+            max_format,
+            supported_rates,
+            supported_bits,
         });
     }
+
+    compute_display_names(&mut out);
 
     out.sort_by(|a, b| {
         b.is_default
             .cmp(&a.is_default)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()))
     });
     Ok(out)
 }
 
-/// Nombre de sorties virtuelles (câbles) détectées, pour le panneau d'aide.
 pub fn virtual_output_names(render: &[DeviceInfo]) -> Vec<String> {
     render
         .iter()
@@ -176,14 +478,12 @@ pub fn virtual_output_names(render: &[DeviceInfo]) -> Vec<String> {
         .collect()
 }
 
-/// Ouvre un endpoint par son identifiant. Le thread appelant doit avoir COM initialisé.
 pub fn open_device(enumerator: &IMMDeviceEnumerator, id: &str) -> Result<IMMDevice, String> {
     let wide: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe { enumerator.GetDevice(PCWSTR(wide.as_ptr())) }
         .map_err(|e| format!("périphérique introuvable (débranché ?) : {e}"))
 }
 
-/// Identifiant et nom de la sortie de lecture par défaut de Windows.
 pub fn default_render_endpoint(enumerator: &IMMDeviceEnumerator) -> Option<(String, String)> {
     let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }.ok()?;
     let id = device_id(&device)?;
@@ -191,14 +491,70 @@ pub fn default_render_endpoint(enumerator: &IMMDeviceEnumerator) -> Option<(Stri
     Some((id, name))
 }
 
-/// Identifiant de la sortie par défaut (pour suivre un changement de périphérique).
 pub fn default_render_id(enumerator: &IMMDeviceEnumerator) -> Option<String> {
     let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }.ok()?;
     device_id(&device)
 }
 
-/// Nom convivial d'un endpoint, ou `None` s'il n'existe plus.
 pub fn endpoint_name(enumerator: &IMMDeviceEnumerator, id: &str) -> Option<String> {
     let device = open_device(enumerator, id).ok()?;
     friendly_name(&device)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk(name: &str, role: Option<&str>, adapter: Option<&str>) -> DeviceInfo {
+        DeviceInfo {
+            id: name.into(),
+            name: name.into(),
+            display_name: name.into(),
+            role_name: role.map(str::to_string),
+            adapter_name: adapter.map(str::to_string),
+            is_default: false,
+            is_virtual: false,
+            format: None,
+            max_format: None,
+            supported_rates: Vec::new(),
+            supported_bits: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn resolves_real_device_names_without_collisions() {
+        let mut devs = vec![
+            mk(
+                "Haut-parleurs (Sound Blaster GS5)",
+                Some("Haut-parleurs"),
+                Some("Sound Blaster GS5"),
+            ),
+            mk(
+                "Haut-parleurs (High Definition Audio Device)",
+                Some("Haut-parleurs"),
+                Some("High Definition Audio Device"),
+            ),
+            mk(
+                "Casque (High Definition Audio Device)",
+                Some("Casque"),
+                Some("High Definition Audio Device"),
+            ),
+            mk(
+                "Odyssey G5 (NVIDIA High Definition Audio)",
+                Some("Odyssey G5"),
+                Some("NVIDIA High Definition Audio"),
+            ),
+            mk(
+                "Patchd Desktop (Patchd Desktop)",
+                Some("Patchd Desktop"),
+                Some("Patchd Desktop"),
+            ),
+        ];
+        compute_display_names(&mut devs);
+        assert_eq!(devs[0].display_name, "Sound Blaster GS5");
+        assert_eq!(devs[1].display_name, "High Definition Audio Device · Haut-parleurs");
+        assert_eq!(devs[2].display_name, "High Definition Audio Device · Casque");
+        assert_eq!(devs[3].display_name, "Odyssey G5");
+        assert_eq!(devs[4].display_name, "Patchd Desktop");
+    }
 }

@@ -1,14 +1,22 @@
-//! Thread de rendu WASAPI pour une sortie : EQ, filtres, volume, délai et
-//! polarité sont appliqués ici, à 48 kHz, avant l'écriture vers le périphérique.
+//! Thread de rendu WASAPI pour une sortie : mixe les sources assignées (taps),
+//! puis applique EQ 5 bandes, filtres HPF/LPF (12/24 dB/oct LR4), mono,
+//! délai lissé, polarité, balance, gain perceptif lissé, volume master et
+//! limiteur doux anti-écrêtage.
 
 use super::devices::open_device;
 use super::format::{stereo_48k, write_stereo_frames, SampleFormat};
+use super::volume::output_slider_to_gain;
 use super::ComGuard;
 use crate::engine::EngineEvent;
-use crate::filter::{ChainParams, StereoChain};
+use crate::filter::{
+    default_eq_bands, ChainParams, EqBand, FilterSlope, StereoChain, EQ_BANDS, HPF_MAX_HZ,
+    HPF_MIN_HZ, LPF_MAX_HZ, LPF_MIN_HZ,
+};
 use crate::hub::{Hub, ReadState, SAMPLE_RATE};
-use parking_lot::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use parking_lot::{Mutex, RwLock};
+use std::collections::HashMap;
+use std::f32::consts::PI;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::Arc;
 use windows::core::Interface;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
@@ -26,6 +34,67 @@ use windows::Win32::System::Threading::{
 pub const MAX_DELAY_MS: f32 = 200.0;
 pub const MAX_GAIN: f32 = 1.5;
 const MAX_CALLBACK_FRAMES: usize = 4096;
+
+/// Une source audio live raccordée à une sortie (chaque route active produit 1..N taps).
+#[derive(Clone)]
+pub struct SourceTap {
+    pub tap_id: String,
+    pub hub: Arc<Hub>,
+    pub gain_db: Arc<AtomicU32>,
+    pub mute: Arc<AtomicBool>,
+}
+
+pub type TapList = Arc<RwLock<Vec<SourceTap>>>;
+
+/// Générateur de signal de test intégré pour calibrer crossover, délai et phase.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum TestSignal {
+    #[default]
+    Off = 0,
+    PinkNoise = 1,
+    Sine100 = 2,
+    Sine440 = 3,
+    Sine1k = 4,
+    LeftTest = 5,
+    RightTest = 6,
+}
+
+impl TestSignal {
+    pub const ALL: [TestSignal; 7] = [
+        TestSignal::Off,
+        TestSignal::PinkNoise,
+        TestSignal::Sine100,
+        TestSignal::Sine440,
+        TestSignal::Sine1k,
+        TestSignal::LeftTest,
+        TestSignal::RightTest,
+    ];
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => TestSignal::PinkNoise,
+            2 => TestSignal::Sine100,
+            3 => TestSignal::Sine440,
+            4 => TestSignal::Sine1k,
+            5 => TestSignal::LeftTest,
+            6 => TestSignal::RightTest,
+            _ => TestSignal::Off,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TestSignal::Off => "Off",
+            TestSignal::PinkNoise => "Bruit rose",
+            TestSignal::Sine100 => "100 Hz",
+            TestSignal::Sine440 => "440 Hz",
+            TestSignal::Sine1k => "1 kHz",
+            TestSignal::LeftTest => "Gauche",
+            TestSignal::RightTest => "Droite",
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -52,7 +121,7 @@ impl LatencyMode {
         }
     }
 
-    /// Marge du tampon circulaire pour l'entrée live (et pré-tampon fichier).
+    /// Marge du tampon circulaire pour les entrées live.
     pub fn target_frames(self) -> usize {
         let ms = match self {
             LatencyMode::Low => 24,
@@ -124,21 +193,59 @@ fn store_f32(a: &AtomicU32, v: f32) {
     a.store(v.to_bits(), Ordering::Relaxed);
 }
 
+struct BandAtomics {
+    freq_hz: AtomicU32,
+    gain_db: AtomicU32,
+    q: AtomicU32,
+}
+
+impl BandAtomics {
+    fn new(b: EqBand) -> Self {
+        Self {
+            freq_hz: AtomicU32::new(b.freq_hz.to_bits()),
+            gain_db: AtomicU32::new(b.gain_db.to_bits()),
+            q: AtomicU32::new(b.q.to_bits()),
+        }
+    }
+
+    fn get(&self) -> EqBand {
+        EqBand {
+            freq_hz: load_f32(&self.freq_hz),
+            gain_db: load_f32(&self.gain_db),
+            q: load_f32(&self.q),
+        }
+        .clamp()
+    }
+
+    fn set(&self, b: EqBand) {
+        let b = b.clamp();
+        store_f32(&self.freq_hz, b.freq_hz);
+        store_f32(&self.gain_db, b.gain_db);
+        store_f32(&self.q, b.q);
+    }
+}
+
 /// Réglages modifiables en direct par l'interface, lus sans verrou par le thread audio.
 pub struct OutputControl {
+    /// Position du curseur de volume (0..=1.5), passée par courbe perceptive.
     gain: AtomicU32,
+    balance: AtomicU32,
+    mono: AtomicBool,
+    limiter: AtomicBool,
     mute: AtomicBool,
     eq_enabled: AtomicBool,
-    low_gain_db: AtomicU32,
-    mid_gain_db: AtomicU32,
-    high_gain_db: AtomicU32,
+    bands: [BandAtomics; EQ_BANDS],
     hpf_enabled: AtomicBool,
     hpf_hz: AtomicU32,
+    hpf_slope: AtomicU8,
     lpf_enabled: AtomicBool,
     lpf_hz: AtomicU32,
+    lpf_slope: AtomicU8,
     invert: AtomicBool,
     delay_ms: AtomicU32,
+    test_signal: AtomicU8,
     peak: AtomicU32,
+    alias: Mutex<Option<String>>,
     info: Mutex<Option<OutputInfo>>,
 }
 
@@ -150,60 +257,118 @@ impl Default for OutputControl {
 
 impl OutputControl {
     pub fn new() -> Self {
+        let d = default_eq_bands();
         Self {
             gain: AtomicU32::new(1.0f32.to_bits()),
+            balance: AtomicU32::new(0.0f32.to_bits()),
+            mono: AtomicBool::new(false),
+            limiter: AtomicBool::new(true),
             mute: AtomicBool::new(false),
             eq_enabled: AtomicBool::new(true),
-            low_gain_db: AtomicU32::new(0.0f32.to_bits()),
-            mid_gain_db: AtomicU32::new(0.0f32.to_bits()),
-            high_gain_db: AtomicU32::new(0.0f32.to_bits()),
+            bands: [
+                BandAtomics::new(d[0]),
+                BandAtomics::new(d[1]),
+                BandAtomics::new(d[2]),
+                BandAtomics::new(d[3]),
+                BandAtomics::new(d[4]),
+            ],
             hpf_enabled: AtomicBool::new(false),
             hpf_hz: AtomicU32::new(80.0f32.to_bits()),
+            hpf_slope: AtomicU8::new(FilterSlope::Db12.to_u8()),
             lpf_enabled: AtomicBool::new(false),
             lpf_hz: AtomicU32::new(16_000.0f32.to_bits()),
+            lpf_slope: AtomicU8::new(FilterSlope::Db12.to_u8()),
             invert: AtomicBool::new(false),
             delay_ms: AtomicU32::new(0.0f32.to_bits()),
+            test_signal: AtomicU8::new(TestSignal::Off as u8),
             peak: AtomicU32::new(0.0f32.to_bits()),
+            alias: Mutex::new(None),
             info: Mutex::new(None),
         }
+    }
+
+    pub fn alias(&self) -> Option<String> {
+        self.alias.lock().clone()
+    }
+    pub fn set_alias(&self, name: Option<String>) {
+        let cleaned = name.and_then(|s| {
+            let t = s.trim().to_string();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t)
+            }
+        });
+        *self.alias.lock() = cleaned;
     }
 
     pub fn gain(&self) -> f32 {
         load_f32(&self.gain)
     }
     pub fn set_gain(&self, v: f32) {
+        let v = if v.is_finite() { v } else { 1.0 };
         store_f32(&self.gain, v.clamp(0.0, MAX_GAIN));
     }
+
+    pub fn balance(&self) -> f32 {
+        load_f32(&self.balance)
+    }
+    pub fn set_balance(&self, v: f32) {
+        let v = if v.is_finite() { v } else { 0.0 };
+        store_f32(&self.balance, v.clamp(-1.0, 1.0));
+    }
+
+    pub fn mono(&self) -> bool {
+        self.mono.load(Ordering::Relaxed)
+    }
+    pub fn set_mono(&self, v: bool) {
+        self.mono.store(v, Ordering::Relaxed);
+    }
+
+    pub fn limiter(&self) -> bool {
+        self.limiter.load(Ordering::Relaxed)
+    }
+    pub fn set_limiter(&self, v: bool) {
+        self.limiter.store(v, Ordering::Relaxed);
+    }
+
     pub fn mute(&self) -> bool {
         self.mute.load(Ordering::Relaxed)
     }
     pub fn set_mute(&self, v: bool) {
         self.mute.store(v, Ordering::Relaxed);
     }
+
     pub fn eq_enabled(&self) -> bool {
         self.eq_enabled.load(Ordering::Relaxed)
     }
     pub fn set_eq_enabled(&self, v: bool) {
         self.eq_enabled.store(v, Ordering::Relaxed);
     }
-    pub fn low_gain_db(&self) -> f32 {
-        load_f32(&self.low_gain_db)
+
+    pub fn band(&self, idx: usize) -> EqBand {
+        self.bands[idx.min(EQ_BANDS - 1)].get()
     }
-    pub fn set_low_gain_db(&self, v: f32) {
-        store_f32(&self.low_gain_db, v.clamp(-12.0, 12.0));
+    pub fn set_band(&self, idx: usize, band: EqBand) {
+        if idx < EQ_BANDS {
+            self.bands[idx].set(band);
+        }
     }
-    pub fn mid_gain_db(&self) -> f32 {
-        load_f32(&self.mid_gain_db)
+    pub fn bands(&self) -> [EqBand; EQ_BANDS] {
+        [
+            self.bands[0].get(),
+            self.bands[1].get(),
+            self.bands[2].get(),
+            self.bands[3].get(),
+            self.bands[4].get(),
+        ]
     }
-    pub fn set_mid_gain_db(&self, v: f32) {
-        store_f32(&self.mid_gain_db, v.clamp(-12.0, 12.0));
+    pub fn set_bands(&self, bands: [EqBand; EQ_BANDS]) {
+        for (i, b) in bands.into_iter().enumerate() {
+            self.bands[i].set(b);
+        }
     }
-    pub fn high_gain_db(&self) -> f32 {
-        load_f32(&self.high_gain_db)
-    }
-    pub fn set_high_gain_db(&self, v: f32) {
-        store_f32(&self.high_gain_db, v.clamp(-12.0, 12.0));
-    }
+
     pub fn hpf_enabled(&self) -> bool {
         self.hpf_enabled.load(Ordering::Relaxed)
     }
@@ -214,8 +379,16 @@ impl OutputControl {
         load_f32(&self.hpf_hz)
     }
     pub fn set_hpf_hz(&self, v: f32) {
-        store_f32(&self.hpf_hz, v.clamp(20.0, 2_000.0));
+        let v = if v.is_finite() { v } else { 80.0 };
+        store_f32(&self.hpf_hz, v.clamp(HPF_MIN_HZ, HPF_MAX_HZ));
     }
+    pub fn hpf_slope(&self) -> FilterSlope {
+        FilterSlope::from_u8(self.hpf_slope.load(Ordering::Relaxed))
+    }
+    pub fn set_hpf_slope(&self, s: FilterSlope) {
+        self.hpf_slope.store(s.to_u8(), Ordering::Relaxed);
+    }
+
     pub fn lpf_enabled(&self) -> bool {
         self.lpf_enabled.load(Ordering::Relaxed)
     }
@@ -226,8 +399,16 @@ impl OutputControl {
         load_f32(&self.lpf_hz)
     }
     pub fn set_lpf_hz(&self, v: f32) {
-        store_f32(&self.lpf_hz, v.clamp(2_000.0, 20_000.0));
+        let v = if v.is_finite() { v } else { 16_000.0 };
+        store_f32(&self.lpf_hz, v.clamp(LPF_MIN_HZ, LPF_MAX_HZ));
     }
+    pub fn lpf_slope(&self) -> FilterSlope {
+        FilterSlope::from_u8(self.lpf_slope.load(Ordering::Relaxed))
+    }
+    pub fn set_lpf_slope(&self, s: FilterSlope) {
+        self.lpf_slope.store(s.to_u8(), Ordering::Relaxed);
+    }
+
     pub fn invert(&self) -> bool {
         self.invert.load(Ordering::Relaxed)
     }
@@ -238,8 +419,17 @@ impl OutputControl {
         load_f32(&self.delay_ms)
     }
     pub fn set_delay_ms(&self, v: f32) {
+        let v = if v.is_finite() { v } else { 0.0 };
         store_f32(&self.delay_ms, v.clamp(0.0, MAX_DELAY_MS));
     }
+
+    pub fn test_signal(&self) -> TestSignal {
+        TestSignal::from_u8(self.test_signal.load(Ordering::Relaxed))
+    }
+    pub fn set_test_signal(&self, s: TestSignal) {
+        self.test_signal.store(s as u8, Ordering::Relaxed);
+    }
+
     pub fn peak(&self) -> f32 {
         load_f32(&self.peak)
     }
@@ -260,83 +450,265 @@ impl OutputControl {
         ChainParams {
             hpf_on: self.hpf_enabled(),
             hpf_hz: self.hpf_hz(),
+            hpf_slope: self.hpf_slope(),
             lpf_on: self.lpf_enabled(),
             lpf_hz: self.lpf_hz(),
+            lpf_slope: self.lpf_slope(),
             eq_on: self.eq_enabled(),
-            low_gain_db: self.low_gain_db(),
-            mid_gain_db: self.mid_gain_db(),
-            high_gain_db: self.high_gain_db(),
+            bands: self.bands(),
         }
     }
 
-    /// Remet EQ, filtres, délai et polarité à plat. Le volume et le mute sont conservés.
+    /// Remet EQ, filtres, délai, balance, mono et polarité à plat (volume, mute, limiteur conservés).
     pub fn reset_processing(&self) {
         self.set_eq_enabled(true);
-        self.set_low_gain_db(0.0);
-        self.set_mid_gain_db(0.0);
-        self.set_high_gain_db(0.0);
+        self.set_bands(default_eq_bands());
         self.set_hpf_enabled(false);
         self.set_hpf_hz(80.0);
+        self.set_hpf_slope(FilterSlope::Db12);
         self.set_lpf_enabled(false);
         self.set_lpf_hz(16_000.0);
+        self.set_lpf_slope(FilterSlope::Db12);
         self.set_invert(false);
+        self.set_mono(false);
+        self.set_balance(0.0);
         self.set_delay_ms(0.0);
     }
 }
 
-/// Traitement par sortie : chaîne de filtres + délai + polarité + gain.
+/// Générateur de signaux de calibration léger (bruit rose de Paul Kellet + sinus).
+struct TestGen {
+    rng: u32,
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    b3: f32,
+    b4: f32,
+    b5: f32,
+    b6: f32,
+    phase: f32,
+}
+
+impl TestGen {
+    fn new() -> Self {
+        Self {
+            rng: 0x1234_5678,
+            b0: 0.0,
+            b1: 0.0,
+            b2: 0.0,
+            b3: 0.0,
+            b4: 0.0,
+            b5: 0.0,
+            b6: 0.0,
+            phase: 0.0,
+        }
+    }
+
+    #[inline]
+    fn next_white(&mut self) -> f32 {
+        // xorshift32
+        let mut x = self.rng;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.rng = x;
+        (x as f32 / u32::MAX as f32) * 2.0 - 1.0
+    }
+
+    #[inline]
+    fn next_pink(&mut self) -> f32 {
+        let white = self.next_white();
+        self.b0 = 0.99886 * self.b0 + white * 0.0555179;
+        self.b1 = 0.99332 * self.b1 + white * 0.0750759;
+        self.b2 = 0.96900 * self.b2 + white * 0.1538520;
+        self.b3 = 0.86650 * self.b3 + white * 0.3104856;
+        self.b4 = 0.55000 * self.b4 + white * 0.5329522;
+        self.b5 = -0.7616 * self.b5 - white * 0.0168980;
+        let out = self.b0 + self.b1 + self.b2 + self.b3 + self.b4 + self.b5 + self.b6 + white * 0.5362;
+        self.b6 = white * 0.115926;
+        out * 0.045
+    }
+
+    #[inline]
+    fn next_sine(&mut self, freq_hz: f32) -> f32 {
+        let v = (self.phase * 2.0 * PI).sin() * 0.18;
+        self.phase += freq_hz / SAMPLE_RATE as f32;
+        if self.phase >= 1.0 {
+            self.phase -= 1.0;
+        }
+        v
+    }
+
+    fn fill(&mut self, signal: TestSignal, out: &mut [[f32; 2]]) {
+        match signal {
+            TestSignal::Off => {}
+            TestSignal::PinkNoise => {
+                for dst in out.iter_mut() {
+                    let v = self.next_pink();
+                    *dst = [v, v];
+                }
+            }
+            TestSignal::Sine100 => {
+                for dst in out.iter_mut() {
+                    let v = self.next_sine(100.0);
+                    *dst = [v, v];
+                }
+            }
+            TestSignal::Sine440 => {
+                for dst in out.iter_mut() {
+                    let v = self.next_sine(440.0);
+                    *dst = [v, v];
+                }
+            }
+            TestSignal::Sine1k => {
+                for dst in out.iter_mut() {
+                    let v = self.next_sine(1_000.0);
+                    *dst = [v, v];
+                }
+            }
+            TestSignal::LeftTest => {
+                for dst in out.iter_mut() {
+                    let v = self.next_sine(440.0);
+                    *dst = [v, 0.0];
+                }
+            }
+            TestSignal::RightTest => {
+                for dst in out.iter_mut() {
+                    let v = self.next_sine(440.0);
+                    *dst = [0.0, v];
+                }
+            }
+        }
+    }
+}
+
+/// Limiteur doux transparent jusqu'à ~−1 dBFS (0.89), puis saturation `tanh` vers 0.995.
+#[inline]
+pub fn soft_limit(x: f32) -> f32 {
+    const KNEE: f32 = 0.89;
+    const CEIL: f32 = 0.995;
+    const HEADROOM: f32 = CEIL - KNEE;
+    let ax = x.abs();
+    if ax <= KNEE {
+        x
+    } else {
+        let compressed = KNEE + HEADROOM * ((ax - KNEE) / HEADROOM).tanh();
+        compressed.copysign(x)
+    }
+}
+
+/// Traitement par sortie : chaîne de filtres + mono + délai lissé + balance/polarité/gain lissés + limiteur.
 struct OutputProcessor {
     chain: StereoChain,
     delay_line: Vec<[f32; 2]>,
     delay_write: usize,
+    smooth_delay: f32,
+    smooth_gain_l: f32,
+    smooth_gain_r: f32,
+    smooth_coeff: f32,
     peak_smooth: f32,
-    /// Gain master linéaire 0..1 partagé par toutes les sorties (0 = muet).
+    test_gen: TestGen,
     master_gain: Arc<AtomicU32>,
 }
 
 impl OutputProcessor {
     fn new(master_gain: Arc<AtomicU32>) -> Self {
-        let frames = (MAX_DELAY_MS * SAMPLE_RATE as f32 / 1000.0).ceil() as usize + 1;
+        let frames = (MAX_DELAY_MS * SAMPLE_RATE as f32 / 1000.0).ceil() as usize + 2;
+        // Constante de lissage ~8 ms à 48 kHz (évite tout clic lors des changements de volume/mute/phase).
+        let smooth_coeff = 1.0 - (-1.0 / (0.008 * SAMPLE_RATE as f32)).exp();
         Self {
             chain: StereoChain::new(),
             delay_line: vec![[0.0; 2]; frames],
             delay_write: 0,
+            smooth_delay: 0.0,
+            smooth_gain_l: 0.0,
+            smooth_gain_r: 0.0,
+            smooth_coeff,
             peak_smooth: 0.0,
+            test_gen: TestGen::new(),
             master_gain,
         }
     }
 
-    fn process_block(&mut self, ctl: &OutputControl, input: &[[f32; 2]], out: &mut [[f32; 2]]) -> f32 {
+    fn process_block(
+        &mut self,
+        ctl: &OutputControl,
+        input: &mut [[f32; 2]],
+        out: &mut [[f32; 2]],
+    ) -> f32 {
+        let test = ctl.test_signal();
+        if test != TestSignal::Off {
+            self.test_gen.fill(test, input);
+        }
+
         self.chain.update(&ctl.chain_params());
         let mute = ctl.mute();
+        let mono = ctl.mono();
+        let limiter = ctl.limiter();
         let master = f32::from_bits(self.master_gain.load(Ordering::Relaxed)).clamp(0.0, 1.0);
-        let gain = if mute { 0.0 } else { ctl.gain() * master };
+        let out_gain = output_slider_to_gain(ctl.gain());
+        let bal = ctl.balance().clamp(-1.0, 1.0);
+        // Balance simple : atténue le canal opposé sans booster au-delà de 1.0.
+        let bal_l = if bal > 0.0 { 1.0 - bal } else { 1.0 };
+        let bal_r = if bal < 0.0 { 1.0 + bal } else { 1.0 };
         let sign = if ctl.invert() { -1.0 } else { 1.0 };
-        let gain_signed = gain * sign;
-        let delay_frames = ((ctl.delay_ms() * 0.001 * SAMPLE_RATE as f32).round() as usize)
-            .min(self.delay_line.len() - 1);
+
+        let target_l = if mute { 0.0 } else { out_gain * master * bal_l * sign };
+        let target_r = if mute { 0.0 } else { out_gain * master * bal_r * sign };
+        let target_delay = (ctl.delay_ms() * 0.001 * SAMPLE_RATE as f32)
+            .clamp(0.0, (self.delay_line.len() - 2) as f32);
         let cap = self.delay_line.len();
+        let alpha = self.smooth_coeff;
         let mut peak = 0.0f32;
 
         for (i, dst) in out.iter_mut().enumerate().take(input.len()) {
-            let mut s = if mute {
-                [0.0f32; 2]
+            let mut s = self.chain.process(input[i]);
+            if mono {
+                let m = 0.5 * (s[0] + s[1]);
+                s = [m, m];
+            }
+
+            // Lissage de la ligne à retard (max ±0.25 frame/échantillon).
+            let dd = target_delay - self.smooth_delay;
+            if dd.abs() > 0.25 {
+                self.smooth_delay += dd.clamp(-0.25, 0.25);
             } else {
-                self.chain.process(input[i])
-            };
-            if delay_frames > 0 {
+                self.smooth_delay = target_delay;
+            }
+
+            if self.smooth_delay > 0.001 || target_delay > 0.001 {
                 let w = self.delay_write;
                 self.delay_line[w] = s;
-                let r = (w + cap - delay_frames) % cap;
-                s = self.delay_line[r];
+                let d_int = self.smooth_delay.floor() as usize;
+                let frac = self.smooth_delay - d_int as f32;
+                let r0 = (w + cap - d_int) % cap;
+                let r1 = (w + cap - (d_int + 1)) % cap;
+                let a = self.delay_line[r0];
+                let b = self.delay_line[r1];
+                s = [a[0] + (b[0] - a[0]) * frac, a[1] + (b[1] - a[1]) * frac];
                 self.delay_write = (w + 1) % cap;
             }
-            s[0] *= gain_signed;
-            s[1] *= gain_signed;
+
+            // Lissage sans clic des gains L/R (mute, volume, balance, polarité).
+            self.smooth_gain_l += (target_l - self.smooth_gain_l) * alpha;
+            self.smooth_gain_r += (target_r - self.smooth_gain_r) * alpha;
+            if (target_l - self.smooth_gain_l).abs() < 1e-5 {
+                self.smooth_gain_l = target_l;
+            }
+            if (target_r - self.smooth_gain_r).abs() < 1e-5 {
+                self.smooth_gain_r = target_r;
+            }
+
+            s[0] *= self.smooth_gain_l;
+            s[1] *= self.smooth_gain_r;
+            if limiter {
+                s[0] = soft_limit(s[0]);
+                s[1] = soft_limit(s[1]);
+            }
             peak = peak.max(s[0].abs()).max(s[1].abs());
             *dst = s;
         }
-        // Crête avec décroissance douce : lisible par l'interface sans clignoter.
+
         if peak >= self.peak_smooth {
             self.peak_smooth = peak;
         } else {
@@ -366,7 +738,8 @@ impl Drop for MmcssGuard {
 
 fn boost_audio_thread() -> Option<MmcssGuard> {
     let mut index = 0u32;
-    let handle = unsafe { AvSetMmThreadCharacteristicsW(windows::core::w!("Pro Audio"), &mut index) }.ok()?;
+    let handle =
+        unsafe { AvSetMmThreadCharacteristicsW(windows::core::w!("Pro Audio"), &mut index) }.ok()?;
     let _ = unsafe { AvSetMmThreadPriority(handle, AVRT_PRIORITY_HIGH) };
     Some(MmcssGuard(handle))
 }
@@ -470,21 +843,16 @@ fn init_exclusive(client: &IAudioClient, latency: LatencyMode) -> Result<StreamS
         .map_err(|e| format!("période du périphérique inconnue : {e}"))?;
     let min_period = min_period.max(1);
     let default_period = default_period.max(min_period);
-    // Périodes essayées dans l'ordre de préférence. En exclusif événementiel,
-    // WASAPI exige que la durée du tampon soit un multiple entier de la période ;
-    // certains pilotes (câbles virtuels, HDMI) n'acceptent qu'une seule période.
     let periods: Vec<i64> = if latency == LatencyMode::Low {
         let mut v = vec![min_period];
         if default_period != min_period {
             v.push(default_period);
         }
         v
+    } else if default_period == min_period {
+        vec![default_period]
     } else {
-        if default_period == min_period {
-            vec![default_period]
-        } else {
-            vec![default_period, min_period]
-        }
+        vec![default_period, min_period]
     };
     let factors: [i64; 4] = [1, 2, 4, 8];
     let mut last_err = String::new();
@@ -493,7 +861,7 @@ fn init_exclusive(client: &IAudioClient, latency: LatencyMode) -> Result<StreamS
         let fmt = stereo_48k(sample_format);
         let hr = unsafe { client.IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &fmt, None) };
         if hr.0 != 0 {
-            continue; // seul un support exact (S_OK) est accepté en exclusif
+            continue;
         }
         for &hns_period in &periods {
             for factor in factors {
@@ -539,32 +907,79 @@ fn init_exclusive(client: &IAudioClient, latency: LatencyMode) -> Result<StreamS
 
     Err(format!(
         "mode exclusif refusé par le périphérique en 48 kHz stéréo ({}). Utilisez le mode partagé.{}",
-        if last_err.is_empty() { "format non supporté" } else { "initialisation impossible" },
-        if last_err.is_empty() { String::new() } else { format!(" Détail : {last_err}") }
+        if last_err.is_empty() {
+            "format non supporté"
+        } else {
+            "initialisation impossible"
+        },
+        if last_err.is_empty() {
+            String::new()
+        } else {
+            format!(" Détail : {last_err}")
+        }
     ))
 }
 
-/// Lit `n` frames depuis le hub, applique la chaîne de traitement de la sortie
-/// et les écrit dans le tampon WASAPI.
+/// Mixe tous les taps assignés à cette sortie dans `mix_buf`.
+fn mix_taps(
+    taps: &TapList,
+    states: &mut HashMap<String, ReadState>,
+    target_lag: usize,
+    mix_buf: &mut [[f32; 2]],
+    tmp_buf: &mut [[f32; 2]],
+) {
+    mix_buf.fill([0.0; 2]);
+    let list = taps.read();
+    if list.is_empty() {
+        states.clear();
+        return;
+    }
+    // Nettoie les curseurs des taps supprimés.
+    if states.len() > list.len() {
+        states.retain(|id, _| list.iter().any(|t| &t.tap_id == id));
+    }
+    for tap in list.iter() {
+        let state = states.entry(tap.tap_id.clone()).or_default();
+        if tap.mute.load(Ordering::Relaxed) {
+            // Avance quand même le curseur pour éviter une désynchronisation au démute.
+            let _ = tap.hub.read_live_frames(state, target_lag, tmp_buf);
+            continue;
+        }
+        let n = tap.hub.read_live_frames(state, target_lag, tmp_buf);
+        if n == 0 {
+            continue;
+        }
+        let db = f32::from_bits(tap.gain_db.load(Ordering::Relaxed));
+        let g = 10f32.powf(db.clamp(-24.0, 24.0) / 20.0);
+        for (dst, src) in mix_buf.iter_mut().zip(tmp_buf.iter()).take(n) {
+            dst[0] += src[0] * g;
+            dst[1] += src[1] * g;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn write_block(
     render: &IAudioRenderClient,
     ctl: &OutputControl,
-    hub: &Hub,
-    tracker: &Arc<AtomicU64>,
-    read_state: &mut ReadState,
+    taps: &TapList,
+    tap_states: &mut HashMap<String, ReadState>,
     processor: &mut OutputProcessor,
     sample_format: SampleFormat,
     target_lag: usize,
     scratch_in: &mut [[f32; 2]],
+    scratch_tmp: &mut [[f32; 2]],
     scratch_out: &mut [[f32; 2]],
     n: usize,
 ) -> Result<usize, String> {
-    hub.read_frames(read_state, target_lag, &mut scratch_in[..n]);
-    if read_state.initialized {
-        tracker.store(read_state.pos, Ordering::Relaxed);
-    }
-    let peak = processor.process_block(ctl, &scratch_in[..n], &mut scratch_out[..n]);
+    mix_taps(
+        taps,
+        tap_states,
+        target_lag,
+        &mut scratch_in[..n],
+        &mut scratch_tmp[..n],
+    );
+    let peak = processor.process_block(ctl, &mut scratch_in[..n], &mut scratch_out[..n]);
     ctl.set_peak(peak);
     let data = unsafe { render.GetBuffer(n as u32) }
         .map_err(|e| format!("GetBuffer WASAPI impossible : {e}"))?;
@@ -574,20 +989,19 @@ fn write_block(
     Ok(n)
 }
 
-/// Mode partagé : remplit tout l'espace libre signalé par `GetCurrentPadding`.
 #[allow(clippy::too_many_arguments)]
 fn fill_available(
     client: &IAudioClient,
     render: &IAudioRenderClient,
     ctl: &OutputControl,
-    hub: &Hub,
-    tracker: &Arc<AtomicU64>,
-    read_state: &mut ReadState,
+    taps: &TapList,
+    tap_states: &mut HashMap<String, ReadState>,
     processor: &mut OutputProcessor,
     sample_format: SampleFormat,
     buffer_frames: u32,
     target_lag: usize,
     scratch_in: &mut [[f32; 2]],
+    scratch_tmp: &mut [[f32; 2]],
     scratch_out: &mut [[f32; 2]],
 ) -> Result<usize, String> {
     let mut written_total = 0usize;
@@ -598,18 +1012,17 @@ fn fill_available(
         if available == 0 {
             break;
         }
-        // On limite chaque lot pour garder des tampons de travail fixes.
         let n = available.min(MAX_CALLBACK_FRAMES as u32) as usize;
         written_total += write_block(
             render,
             ctl,
-            hub,
-            tracker,
-            read_state,
+            taps,
+            tap_states,
             processor,
             sample_format,
             target_lag,
             scratch_in,
+            scratch_tmp,
             scratch_out,
             n,
         )?;
@@ -617,21 +1030,17 @@ fn fill_available(
     Ok(written_total)
 }
 
-/// Mode exclusif : en événementiel, `GetCurrentPadding` renvoie toujours la
-/// taille du tampon (cf. documentation WASAPI) et n'est donc pas exploitable.
-/// On écrit un nombre fixe de frames : tout le tampon avant `Start`, puis une
-/// période à chaque événement (le moteur audio vient d'en libérer autant).
 #[allow(clippy::too_many_arguments)]
 fn fill_fixed(
     render: &IAudioRenderClient,
     ctl: &OutputControl,
-    hub: &Hub,
-    tracker: &Arc<AtomicU64>,
-    read_state: &mut ReadState,
+    taps: &TapList,
+    tap_states: &mut HashMap<String, ReadState>,
     processor: &mut OutputProcessor,
     sample_format: SampleFormat,
     target_lag: usize,
     scratch_in: &mut [[f32; 2]],
+    scratch_tmp: &mut [[f32; 2]],
     scratch_out: &mut [[f32; 2]],
     mut frames: usize,
 ) -> Result<usize, String> {
@@ -641,13 +1050,13 @@ fn fill_fixed(
         written_total += write_block(
             render,
             ctl,
-            hub,
-            tracker,
-            read_state,
+            taps,
+            tap_states,
             processor,
             sample_format,
             target_lag,
             scratch_in,
+            scratch_tmp,
             scratch_out,
             n,
         )?;
@@ -660,7 +1069,7 @@ fn fill_fixed(
 pub fn run_output(
     device_id: &str,
     ctl: &Arc<OutputControl>,
-    hub: &Arc<Hub>,
+    taps: &TapList,
     mode: StreamMode,
     latency: LatencyMode,
     stop: &Arc<AtomicBool>,
@@ -690,29 +1099,26 @@ pub fn run_output(
         .map_err(|e| format!("service de rendu WASAPI indisponible : {e}"))?;
 
     ctl.set_info(setup.info.clone());
-    let tracker = hub.register_reader();
     let target_lag = latency.target_frames();
-    let mut read_state = ReadState::default();
+    let mut tap_states: HashMap<String, ReadState> = HashMap::new();
     let mut processor = OutputProcessor::new(master_gain.clone());
     let mut scratch_in = vec![[0.0f32; 2]; MAX_CALLBACK_FRAMES];
+    let mut scratch_tmp = vec![[0.0f32; 2]; MAX_CALLBACK_FRAMES];
     let mut scratch_out = vec![[0.0f32; 2]; MAX_CALLBACK_FRAMES];
 
     let result = (|| -> Result<(), String> {
         let exclusive = mode == StreamMode::Exclusive;
-        // Pré-remplit le tampon avant le démarrage pour éviter un premier blanc.
-        // En partagé on remplit l'espace libre ; en exclusif on écrit tout le
-        // tampon (voir `fill_fixed`).
         if exclusive {
             fill_fixed(
                 &render,
                 ctl,
-                hub,
-                &tracker,
-                &mut read_state,
+                taps,
+                &mut tap_states,
                 &mut processor,
                 setup.sample_format,
                 target_lag,
                 &mut scratch_in,
+                &mut scratch_tmp,
                 &mut scratch_out,
                 setup.buffer_frames as usize,
             )?;
@@ -721,39 +1127,36 @@ pub fn run_output(
                 &client,
                 &render,
                 ctl,
-                hub,
-                &tracker,
-                &mut read_state,
+                taps,
+                &mut tap_states,
                 &mut processor,
                 setup.sample_format,
                 setup.buffer_frames,
                 target_lag,
                 &mut scratch_in,
+                &mut scratch_tmp,
                 &mut scratch_out,
             )?;
         }
         unsafe { client.Start() }.map_err(|e| format!("démarrage du flux impossible : {e}"))?;
 
         while !stop.load(Ordering::Acquire) {
-            // WAIT_OBJECT_0 (événement) ou WAIT_TIMEOUT (réveil périodique pour vérifier stop).
             let wait = unsafe { WaitForSingleObject(event.0, 25) };
             if stop.load(Ordering::Acquire) {
                 break;
             }
             if exclusive {
-                // Chaque événement signale qu'une période vient d'être jouée :
-                // on réécrit exactement une période pour garder le tampon plein.
                 if wait == WAIT_OBJECT_0 {
                     fill_fixed(
                         &render,
                         ctl,
-                        hub,
-                        &tracker,
-                        &mut read_state,
+                        taps,
+                        &mut tap_states,
                         &mut processor,
                         setup.sample_format,
                         target_lag,
                         &mut scratch_in,
+                        &mut scratch_tmp,
                         &mut scratch_out,
                         setup.info.period_frames as usize,
                     )?;
@@ -763,14 +1166,14 @@ pub fn run_output(
                     &client,
                     &render,
                     ctl,
-                    hub,
-                    &tracker,
-                    &mut read_state,
+                    taps,
+                    &mut tap_states,
                     &mut processor,
                     setup.sample_format,
                     setup.buffer_frames,
                     target_lag,
                     &mut scratch_in,
+                    &mut scratch_tmp,
                     &mut scratch_out,
                 )?;
             }
@@ -779,18 +1182,15 @@ pub fn run_output(
     })();
 
     let _ = unsafe { client.Stop() };
-    hub.unregister_reader(&tracker);
     ctl.set_peak(0.0);
     result
 }
 
-/// Point d'entrée du thread : envoie un événement à l'interface en cas d'erreur
-/// ou d'arrêt inattendu.
 #[allow(clippy::too_many_arguments)]
 pub fn output_thread_main(
     device_id: String,
     ctl: Arc<OutputControl>,
-    hub: Arc<Hub>,
+    taps: TapList,
     mode: StreamMode,
     latency: LatencyMode,
     stop: Arc<AtomicBool>,
@@ -798,7 +1198,7 @@ pub fn output_thread_main(
     master_gain: Arc<AtomicU32>,
 ) {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_output(&device_id, &ctl, &hub, mode, latency, &stop, &master_gain)
+        run_output(&device_id, &ctl, &taps, mode, latency, &stop, &master_gain)
     }));
     ctl.set_peak(0.0);
     let err = match result {
@@ -820,50 +1220,73 @@ pub fn output_thread_main(
 mod tests {
     use super::*;
 
-    /// Rend un bloc constant et retourne la crête (l'EQ par défaut est neutre,
-    /// le rapport entre deux rendus ne dépend pas du filtrage).
-    fn peak_with(master: f32, ctl_gain: f32, ctl_mute: bool) -> f32 {
-        let ctl = OutputControl::new();
-        ctl.set_gain(ctl_gain);
-        ctl.set_mute(ctl_mute);
+    fn render_settled(ctl: &OutputControl, master: f32, input_val: [f32; 2]) -> [f32; 2] {
         let master_gain = Arc::new(AtomicU32::new(master.to_bits()));
         let mut proc = OutputProcessor::new(master_gain);
-        let input = vec![[0.8f32, -0.8f32]; 512];
-        let mut out = vec![[0.0f32; 2]; 512];
-        proc.process_block(&ctl, &input, &mut out);
-        out.iter().fold(0.0f32, |m, s| m.max(s[0].abs()).max(s[1].abs()))
+        let mut input = vec![input_val; 2048];
+        let mut out = vec![[0.0f32; 2]; 2048];
+        proc.process_block(ctl, &mut input, &mut out);
+        out[2047]
     }
 
     #[test]
-    fn master_gain_attenuates_every_output_without_touching_output_gain() {
-        let full = peak_with(1.0, 0.8, false);
-        let half = peak_with(0.5, 0.8, false);
-        let silent = peak_with(0.0, 0.8, false);
-        assert!(full > 0.5, "crête attendue > 0.5, obtenu {full}");
-        assert!((half - full * 0.5).abs() < 1e-4, "half={half} full={full}");
-        assert_eq!(silent, 0.0);
-    }
-
-    #[test]
-    fn master_gain_follows_shared_state_changes() {
+    fn perceptual_master_and_output_gain_work() {
         let ctl = OutputControl::new();
-        let master_gain = Arc::new(AtomicU32::new(1.0f32.to_bits()));
-        let mut proc = OutputProcessor::new(master_gain.clone());
-        let input = vec![[0.6f32, 0.6f32]; 256];
-        let mut out = vec![[0.0f32; 2]; 256];
-        proc.process_block(&ctl, &input, &mut out);
-        let full = out[255][0].abs();
-        master_gain.store(0.25f32.to_bits(), Ordering::Relaxed);
-        proc.process_block(&ctl, &input, &mut out);
-        let quarter = out[255][0].abs();
-        // Les filtres ont eu le temps de se stabiliser : le rapport vaut 0.25.
+        ctl.set_eq_enabled(false);
+        ctl.set_limiter(false);
+        ctl.set_gain(1.0);
+        let full = render_settled(&ctl, 1.0, [0.8, 0.8])[0];
+        let half_master = render_settled(&ctl, super::super::volume::master_slider_to_gain(0.5), [0.8, 0.8])[0];
         assert!(
-            (quarter - full * 0.25).abs() < 1e-3,
-            "quarter={quarter} full={full}"
+            (half_master / full - 0.5f32.powf(2.4)).abs() < 0.02,
+            "half={half_master} full={full}"
         );
-        // Mute de sortie toujours prioritaire.
-        ctl.set_mute(true);
-        proc.process_block(&ctl, &input, &mut out);
-        assert_eq!(out[255][0], 0.0);
+    }
+
+    #[test]
+    fn mono_and_balance_behave_correctly() {
+        let ctl = OutputControl::new();
+        ctl.set_eq_enabled(false);
+        ctl.set_mono(true);
+        let m = render_settled(&ctl, 1.0, [0.8, 0.0]);
+        assert!((m[0] - 0.4).abs() < 0.02);
+        assert!((m[1] - 0.4).abs() < 0.02);
+
+        ctl.set_mono(false);
+        ctl.set_balance(1.0); // tout à droite
+        let r = render_settled(&ctl, 1.0, [0.6, 0.6]);
+        assert!(r[0].abs() < 0.01);
+        assert!((r[1] - 0.6).abs() < 0.02);
+    }
+
+    #[test]
+    fn soft_limiter_preserves_below_knee_and_caps_above() {
+        assert_eq!(soft_limit(0.5), 0.5);
+        assert_eq!(soft_limit(-0.85), -0.85);
+        let hot = soft_limit(5.0);
+        assert!(hot > 0.89 && hot < 1.0, "hot={hot}");
+        assert!(soft_limit(-5.0) > -1.0);
+    }
+
+    #[test]
+    fn lpf_accepts_20hz_subwoofer_range() {
+        let ctl = OutputControl::new();
+        ctl.set_lpf_hz(20.0);
+        assert_eq!(ctl.lpf_hz(), 20.0);
+        ctl.set_lpf_hz(80.0);
+        assert_eq!(ctl.lpf_hz(), 80.0);
+    }
+
+    #[test]
+    fn test_signal_generator_emits_audio() {
+        let ctl = OutputControl::new();
+        ctl.set_eq_enabled(false);
+        ctl.set_test_signal(TestSignal::Sine440);
+        let master_gain = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+        let mut proc = OutputProcessor::new(master_gain);
+        let mut input = vec![[0.0f32; 2]; 2048];
+        let mut out = vec![[0.0f32; 2]; 2048];
+        let peak = proc.process_block(&ctl, &mut input, &mut out);
+        assert!(peak > 0.1 && peak < 0.25, "peak={peak}");
     }
 }

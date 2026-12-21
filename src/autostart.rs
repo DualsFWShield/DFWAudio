@@ -1,11 +1,13 @@
 //! Démarrage automatique avec Windows : valeur dans
 //! `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, sans droits administrateur.
+//! Vérifie que le chemin enregistré correspond à l'exécutable courant et
+//! supporte `--minimized`.
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
-    HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SAM_FLAGS, REG_SZ,
+    HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SAM_FLAGS, REG_SZ, REG_VALUE_TYPE,
 };
 
 const RUN_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
@@ -23,26 +25,72 @@ fn open_run_key(access: REG_SAM_FLAGS) -> Result<HKEY, String> {
     Ok(key)
 }
 
-/// `true` si l'application est enregistrée pour démarrer avec Windows.
-pub fn is_enabled() -> bool {
-    let Ok(key) = open_run_key(KEY_QUERY_VALUE) else {
-        return false;
+fn read_raw_value() -> Option<String> {
+    let key = open_run_key(KEY_QUERY_VALUE).ok()?;
+    let mut kind = REG_VALUE_TYPE(0);
+    let mut size = 0u32;
+    let err = unsafe { RegQueryValueExW(key, VALUE_NAME, None, Some(&mut kind), None, Some(&mut size)) };
+    if err != ERROR_SUCCESS || size == 0 {
+        unsafe {
+            let _ = RegCloseKey(key);
+        }
+        return None;
+    }
+    let mut buf = vec![0u16; (size as usize + 1) / 2];
+    let mut size2 = (buf.len() * 2) as u32;
+    let err2 = unsafe {
+        RegQueryValueExW(
+            key,
+            VALUE_NAME,
+            None,
+            Some(&mut kind),
+            Some(buf.as_mut_ptr() as *mut u8),
+            Some(&mut size2),
+        )
     };
-    let exists = unsafe { RegQueryValueExW(key, VALUE_NAME, None, None, None, None) }
-        == ERROR_SUCCESS;
     unsafe {
         let _ = RegCloseKey(key);
     }
-    exists
+    if err2 != ERROR_SUCCESS || kind != REG_SZ {
+        return None;
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..end]))
 }
 
-/// Enregistre l'exécutable courant pour un lancement à l'ouverture de session.
-pub fn enable() -> Result<(), String> {
+fn expected_exe_lower() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    Some(exe.display().to_string().to_lowercase())
+}
+
+/// `true` si la clé existe ET pointe vers l'exécutable courant.
+pub fn is_enabled() -> bool {
+    let Some(val) = read_raw_value() else {
+        return false;
+    };
+    let Some(exe) = expected_exe_lower() else {
+        return true;
+    };
+    val.to_lowercase().contains(&exe)
+}
+
+/// Si une entrée `DFWAudioRouter` existe déjà (ex. après installation ou
+/// déplacement), la synchronise vers l'exécutable courant et le flag `--minimized`.
+pub fn sync_if_enabled(start_minimized: bool) {
+    if read_raw_value().is_some() {
+        let _ = enable(start_minimized);
+    }
+}
+
+pub fn enable(start_minimized: bool) -> Result<(), String> {
     let exe = std::env::current_exe()
         .map_err(|e| format!("chemin de l'application inconnu : {e}"))?;
-    let command = format!("\"{}\"", exe.display());
+    let command = if start_minimized {
+        format!("\"{}\" --minimized", exe.display())
+    } else {
+        format!("\"{}\"", exe.display())
+    };
     let wide: Vec<u16> = command.encode_utf16().chain(std::iter::once(0)).collect();
-    // REG_SZ attend des octets UTF-16 (terminateur nul compris).
     let bytes = unsafe {
         std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * size_of::<u16>())
     };
@@ -60,7 +108,6 @@ pub fn enable() -> Result<(), String> {
     Ok(())
 }
 
-/// Retire l'application du démarrage automatique.
 pub fn disable() -> Result<(), String> {
     let key = open_run_key(KEY_SET_VALUE)?;
     let err = unsafe { RegDeleteValueW(key, VALUE_NAME) };
@@ -77,9 +124,9 @@ pub fn disable() -> Result<(), String> {
     }
 }
 
-pub fn set(enabled: bool) -> Result<(), String> {
+pub fn set(enabled: bool, start_minimized: bool) -> Result<(), String> {
     if enabled {
-        enable()
+        enable(start_minimized)
     } else {
         disable()
     }

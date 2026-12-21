@@ -7,12 +7,17 @@ fn main() {
             Ok(devs) => {
                 for d in devs {
                     println!(
-                        "{}{} | virtual={} | {} | id={}",
+                        "{}{} | full={} | {} | max={} | supported={:?}",
                         if d.is_default { "* " } else { "  " },
+                        d.display_name,
                         d.name,
-                        d.is_virtual,
-                        d.format_label(),
-                        d.id
+                        d.format
+                            .map(|f| f.quality_label())
+                            .unwrap_or_else(|| "inconnu".into()),
+                        d.max_format
+                            .map(|f| f.quality_label())
+                            .unwrap_or_else(|| "inconnu".into()),
+                        d.supported_summary().unwrap_or_else(|| "-".into()),
                     );
                 }
             }

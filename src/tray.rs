@@ -1,63 +1,85 @@
-//! Icône de la zone de notification (zone système) et son menu Ouvrir / Quitter.
-//!
-//! Un thread dédié crée une fenêtre cachée qui reçoit les clics et le menu
-//! contextuel de l'icône. Les actions sont transmises à l'interface par un
-//! canal ; le thread force aussi un repaint egui pour que l'application soit
-//! réveillée même lorsque sa fenêtre est masquée.
+//! Icône de la zone de notification (zone système), menu enrichi,
+//! raccourci clavier global (`Ctrl+Alt+M`), réveil d'instance unique et
+//! arrêt Windows propre (`WM_QUERYENDSESSION` / `WM_ENDSESSION`).
 
 use crate::icon;
+use crate::single_instance;
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use parking_lot::Mutex;
 use std::ptr;
-use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    CreateBitmap, CreateDIBSection, DeleteObject, GetDC, ReleaseDC, BITMAPINFO, BITMAPINFOHEADER,
+    BI_RGB, DIB_RGB_COLORS, HBITMAP, HBRUSH, HGDIOBJ,
+};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
 };
-use windows::Win32::System::Threading::GetCurrentProcessId;
-use windows::Win32::Graphics::Gdi::{
-    CreateBitmap, CreateDIBSection, DeleteObject, GetDC, ReleaseDC, BITMAPINFO, BITMAPINFOHEADER,
-    BI_RGB, DIB_RGB_COLORS, HBRUSH, HBITMAP, HGDIOBJ,
-};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
+};
 use windows::Win32::UI::Shell::{
-    ITaskbarList, Shell_NotifyIconW, TaskbarList, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD,
-    NIM_DELETE, NOTIFYICONDATAW,
+    ITaskbarList, Shell_NotifyIconW, TaskbarList, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP,
+    NIIF_ERROR, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows, GetClassNameW,
-    GetCursorPos, GetMessageW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, LoadIconW,
-    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
-    ShowWindow, TrackPopupMenuEx, TranslateMessage, HCURSOR, HICON, ICONINFO, IDI_APPLICATION,
-    MF_SEPARATOR, MF_STRING, MSG, SW_MINIMIZE, SW_RESTORE, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
-    WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WNDCLASS_STYLES,
+    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows, GetCursorPos,
+    GetMessageW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, LoadIconW, PostMessageW,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, ShowWindow,
+    TrackPopupMenuEx, TranslateMessage, HCURSOR, HICON, ICONINFO, IDI_APPLICATION, MF_CHECKED,
+    MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SW_MINIMIZE, SW_RESTORE,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
+    WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONUP,
+    WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP, WNDCLASSW, WNDCLASS_STYLES,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TrayAction {
-    /// Afficher / ramener la fenêtre principale.
     Show,
-    /// Quitter réellement l'application.
+    ToggleMasterMute,
+    ToggleIsolation,
+    SelectProfile(String),
     Quit,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TrayState {
+    pub master_volume: f32,
+    pub master_muted: bool,
+    pub output_count: usize,
+    pub isolated: bool,
+    pub profiles: Vec<String>,
+    pub active_profile: Option<String>,
 }
 
 const TRAY_ICON_ID: u32 = 1;
 const TRAY_CALLBACK_MESSAGE: u32 = WM_APP + 1;
-const CMD_SHOW: usize = 1;
-const CMD_QUIT: usize = 2;
+const TRAY_UPDATE_TIP_MSG: u32 = WM_APP + 2;
+const TRAY_HOTKEY_SYNC_MSG: u32 = WM_APP + 3;
 
-static ACTION_SINK: OnceLock<(Sender<TrayAction>, egui::Context, isize)> = OnceLock::new();
+const CMD_SHOW: usize = 1;
+const CMD_MUTE: usize = 2;
+const CMD_ISOLATE: usize = 3;
+const CMD_QUIT: usize = 4;
+const CMD_PROFILE_BASE: usize = 1000;
+const HOTKEY_MUTE_ID: i32 = 1;
+
+static ACTION_SINK: OnceLock<(Sender<TrayAction>, egui::Context, isize, Arc<Mutex<TrayState>>)> =
+    OnceLock::new();
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
+static ACTIVATE_MSG: AtomicU32 = AtomicU32::new(0);
 static WINDOW_HANDLE: AtomicIsize = AtomicIsize::new(0);
 static ICON_HANDLE: AtomicIsize = AtomicIsize::new(0);
+static HOTKEYS_WANTED: AtomicBool = AtomicBool::new(true);
 
-/// Retrouve la fenêtre principale d'egui (classe et titre de winit) parmi les
-/// fenêtres du processus courant. Retourne `0` si elle n'est pas trouvée.
+/// Retrouve la fenêtre principale d'egui du processus courant par son titre.
 pub fn find_main_window() -> isize {
     let mut found: isize = 0;
     unsafe {
@@ -75,12 +97,7 @@ unsafe extern "system" fn enum_main_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
     if pid != GetCurrentProcessId() {
         return true.into();
     }
-    let mut class = [0u16; 64];
-    let n = GetClassNameW(hwnd, &mut class).clamp(0, class.len() as i32) as usize;
-    if String::from_utf16_lossy(&class[..n]) != "Window Class" {
-        return true.into();
-    }
-    let mut title = [0u16; 64];
+    let mut title = [0u16; 128];
     let m = GetWindowTextW(hwnd, &mut title).clamp(0, title.len() as i32) as usize;
     if String::from_utf16_lossy(&title[..m]) == "DFW Audio Router" {
         *(lparam.0 as *mut isize) = hwnd.0 as isize;
@@ -89,18 +106,6 @@ unsafe extern "system" fn enum_main_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
     true.into()
 }
 
-/// Retire la fenêtre de la barre des tâches (elle n'apparaît plus que dans la
-/// zone de notification / icônes cachées).
-///
-/// On minimise au niveau Win32 plutôt que de masquer la fenêtre
-/// (`ShowWindow(SW_HIDE)` ou `ViewportCommand::Visible(false)`) : avec
-/// eframe 0.31, une fenêtre invisible ne reçoit plus `WM_PAINT`, donc le
-/// repaint programmé pour les VU-mètres déclenche `ControlFlow::Poll` et la
-/// boucle d'événements tourne à vide (100 % d'un cœur). Une fenêtre réduite
-/// reste visible au sens Win32 et continue de recevoir `WM_PAINT` ; comme
-/// l'application ne demande plus de repaint tant qu'elle est en arrière-plan,
-/// eframe se met en attente et ne consomme plus de CPU. `ITaskbarList`
-/// `DeleteTab` la retire ensuite de la barre des tâches.
 pub fn minimize_window(hwnd: isize) {
     if hwnd != 0 {
         unsafe {
@@ -110,14 +115,12 @@ pub fn minimize_window(hwnd: isize) {
     }
 }
 
-/// Retire le bouton de la fenêtre de la barre des tâches.
 pub fn hide_from_taskbar(hwnd: isize) {
     with_taskbar(hwnd, |tb, hwnd| unsafe {
         let _ = tb.DeleteTab(hwnd);
     });
 }
 
-/// Remet le bouton de la fenêtre dans la barre des tâches.
 pub fn show_in_taskbar(hwnd: isize) {
     with_taskbar(hwnd, |tb, hwnd| unsafe {
         let _ = tb.AddTab(hwnd);
@@ -129,9 +132,6 @@ fn with_taskbar(hwnd: isize, f: impl FnOnce(&ITaskbarList, HWND)) {
         return;
     }
     unsafe {
-        // Le thread UI peut déjà être dans un appartement COM (STA ou MTA) :
-        // on initialise seulement si nécessaire et on ne désinitialise que
-        // dans ce cas (`RPC_E_CHANGED_MODE` = déjà initialisé autrement).
         let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let initialized = hr.is_ok();
         if let Ok(tb) = CoCreateInstance::<_, ITaskbarList>(&TaskbarList, None, CLSCTX_ALL) {
@@ -146,56 +146,98 @@ fn with_taskbar(hwnd: isize, f: impl FnOnce(&ITaskbarList, HWND)) {
 }
 
 fn send_action(action: TrayAction) {
-    if let Some((tx, ctx, main_hwnd)) = ACTION_SINK.get() {
+    if let Some((tx, ctx, main_hwnd, _)) = ACTION_SINK.get() {
         let hwnd = *main_hwnd;
-        if hwnd != 0 {
+        if hwnd != 0 && matches!(action, TrayAction::Show) {
             unsafe {
-                match action {
-                    TrayAction::Show => {
-                        // Restaure la fenêtre réduite, la remet dans la barre
-                        // des tâches et la met au premier plan.
-                        show_in_taskbar(hwnd);
-                        let _ = ShowWindow(HWND(hwnd as _), SW_RESTORE);
-                        let _ = SetForegroundWindow(HWND(hwnd as _));
-                    }
-                    TrayAction::Quit => {
-                        // La fenêtre réduite reçoit encore WM_PAINT : le
-                        // repaint demandé ci-dessous réveille `update`, qui
-                        // traite la fermeture sans réafficher la fenêtre.
-                    }
-                }
+                show_in_taskbar(hwnd);
+                let _ = ShowWindow(HWND(hwnd as _), SW_RESTORE);
+                let _ = SetForegroundWindow(HWND(hwnd as _));
             }
         }
         let _ = tx.send(action);
-        // Réveille la boucle d'événements egui.
         ctx.request_repaint();
     }
 }
 
-/// Zone de notification de l'application. Le `Drop` retire l'icône et arrête
-/// le thread.
 pub struct Tray {
     rx: Receiver<TrayAction>,
+    state: Arc<Mutex<TrayState>>,
     join: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Tray {
-    /// Installe l'icône et le menu. `ctx` sert à réveiller l'interface et
-    /// `main_hwnd` est le handle de la fenêtre principale (0 si inconnu).
-    pub fn start(ctx: egui::Context, main_hwnd: isize) -> Self {
+    pub fn start(ctx: egui::Context, main_hwnd: isize, hotkeys_enabled: bool) -> Self {
         let (tx, rx) = unbounded();
+        let state = Arc::new(Mutex::new(TrayState::default()));
+        HOTKEYS_WANTED.store(hotkeys_enabled, Ordering::Relaxed);
+        let state_t = state.clone();
         let join = thread::Builder::new()
             .name("dfw-tray".into())
-            .spawn(move || thread_main(ctx, tx, main_hwnd))
+            .spawn(move || thread_main(ctx, tx, main_hwnd, state_t))
             .ok();
         Self {
             rx,
+            state,
             join: Mutex::new(join),
         }
     }
 
     pub fn try_recv(&self) -> Option<TrayAction> {
         self.rx.try_recv().ok()
+    }
+
+    pub fn update_state(&self, next: TrayState) {
+        {
+            let mut guard = self.state.lock();
+            if *guard == next {
+                return;
+            }
+            *guard = next;
+        }
+        let hwnd = WINDOW_HANDLE.load(Ordering::Relaxed);
+        if hwnd != 0 {
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd as _)),
+                    TRAY_UPDATE_TIP_MSG,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
+
+    pub fn set_hotkeys_enabled(&self, enabled: bool) {
+        HOTKEYS_WANTED.store(enabled, Ordering::Relaxed);
+        let hwnd = WINDOW_HANDLE.load(Ordering::Relaxed);
+        if hwnd != 0 {
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd as _)),
+                    TRAY_HOTKEY_SYNC_MSG,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
+
+    /// Affiche une notification discrète Windows (utilisée quand la fenêtre est cachée).
+    pub fn notify(&self, title: &str, message: &str, is_error: bool) {
+        let hwnd = WINDOW_HANDLE.load(Ordering::Relaxed);
+        if hwnd == 0 {
+            return;
+        }
+        unsafe {
+            let mut nid = NOTIFYICONDATAW::default();
+            fill_icon_fields(&mut nid, HWND(hwnd as _));
+            nid.uFlags = NIF_INFO;
+            nid.dwInfoFlags = if is_error { NIIF_ERROR } else { NIIF_INFO };
+            copy_wide(title, &mut nid.szInfoTitle);
+            copy_wide(message, &mut nid.szInfo);
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
     }
 }
 
@@ -213,13 +255,60 @@ impl Drop for Tray {
     }
 }
 
-fn thread_main(ctx: egui::Context, tx: Sender<TrayAction>, main_hwnd: isize) {
-    let _ = ACTION_SINK.set((tx, ctx, main_hwnd));
+fn copy_wide(text: &str, dst: &mut [u16]) {
+    if dst.is_empty() {
+        return;
+    }
+    dst.fill(0);
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    let n = wide.len().min(dst.len() - 1);
+    dst[..n].copy_from_slice(&wide[..n]);
+}
+
+fn build_tooltip(state: &TrayState) -> String {
+    let vol = if state.master_muted {
+        "muet".to_string()
+    } else {
+        format!("{:.0} %", (state.master_volume * 100.0).round())
+    };
+    let outs = if state.output_count == 1 {
+        "1 sortie".to_string()
+    } else {
+        format!("{} sorties", state.output_count)
+    };
+    if state.isolated {
+        format!("DFW Audio Router · {vol} · {outs} · isolé")
+    } else {
+        format!("DFW Audio Router · {vol} · {outs}")
+    }
+}
+
+fn sync_hotkey(hwnd: HWND) {
+    unsafe {
+        let _ = UnregisterHotKey(Some(hwnd), HOTKEY_MUTE_ID);
+        if HOTKEYS_WANTED.load(Ordering::Relaxed) {
+            let _ = RegisterHotKey(
+                Some(hwnd),
+                HOTKEY_MUTE_ID,
+                MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                b'M' as u32,
+            );
+        }
+    }
+}
+
+fn thread_main(
+    ctx: egui::Context,
+    tx: Sender<TrayAction>,
+    main_hwnd: isize,
+    state: Arc<Mutex<TrayState>>,
+) {
+    let _ = ACTION_SINK.set((tx, ctx, main_hwnd, state));
     unsafe {
         let hinstance = GetModuleHandleW(None)
             .map(|m| HINSTANCE(m.0))
             .unwrap_or_default();
-        let class_name = w!("DFWAudioRouterTrayWindow");
+        let class_name = single_instance::TRAY_WINDOW_CLASS;
         let wc = WNDCLASSW {
             style: WNDCLASS_STYLES(0),
             lpfnWndProc: Some(wnd_proc),
@@ -236,7 +325,7 @@ fn thread_main(ctx: egui::Context, tx: Sender<TrayAction>, main_hwnd: isize) {
         let Ok(hwnd) = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             class_name,
-            w!("DFW Audio Router"),
+            w!("DFW Audio Router Tray"),
             WINDOW_STYLE(0),
             0,
             0,
@@ -254,7 +343,9 @@ fn thread_main(ctx: egui::Context, tx: Sender<TrayAction>, main_hwnd: isize) {
             RegisterWindowMessageW(w!("TaskbarCreated")),
             Ordering::Relaxed,
         );
+        ACTIVATE_MSG.store(single_instance::activate_message_id(), Ordering::Relaxed);
         add_icon(hwnd);
+        sync_hotkey(hwnd);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -262,6 +353,7 @@ fn thread_main(ctx: egui::Context, tx: Sender<TrayAction>, main_hwnd: isize) {
             DispatchMessageW(&msg);
         }
 
+        let _ = UnregisterHotKey(Some(hwnd), HOTKEY_MUTE_ID);
         remove_icon(hwnd);
         let icon = ICON_HANDLE.swap(0, Ordering::Relaxed);
         if icon != 0 {
@@ -286,15 +378,29 @@ unsafe fn add_icon(hwnd: HWND) {
         icon = created.0 as isize;
         ICON_HANDLE.store(icon, Ordering::Relaxed);
     }
+    let tip = ACTION_SINK
+        .get()
+        .map(|(_, _, _, st)| build_tooltip(&st.lock()))
+        .unwrap_or_else(|| "DFW Audio Router".to_string());
     let mut nid = NOTIFYICONDATAW::default();
     fill_icon_fields(&mut nid, hwnd);
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = TRAY_CALLBACK_MESSAGE;
     nid.hIcon = HICON(icon as _);
-    let tip: Vec<u16> = "DFW Audio Router".encode_utf16().collect();
-    let n = tip.len().min(nid.szTip.len() - 1);
-    nid.szTip[..n].copy_from_slice(&tip[..n]);
+    copy_wide(&tip, &mut nid.szTip);
     let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+}
+
+unsafe fn update_tip(hwnd: HWND) {
+    let tip = ACTION_SINK
+        .get()
+        .map(|(_, _, _, st)| build_tooltip(&st.lock()))
+        .unwrap_or_else(|| "DFW Audio Router".to_string());
+    let mut nid = NOTIFYICONDATAW::default();
+    fill_icon_fields(&mut nid, hwnd);
+    nid.uFlags = NIF_TIP;
+    copy_wide(&tip, &mut nid.szTip);
+    let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
 unsafe fn remove_icon(hwnd: HWND) {
@@ -307,15 +413,50 @@ unsafe fn show_menu(hwnd: HWND) {
     let Ok(menu) = CreatePopupMenu() else {
         return;
     };
+    let st = ACTION_SINK
+        .get()
+        .map(|(_, _, _, s)| s.lock().clone())
+        .unwrap_or_default();
+
     let _ = AppendMenuW(menu, MF_STRING, CMD_SHOW, w!("Ouvrir DFW Audio Router"));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    let _ = AppendMenuW(
+        menu,
+        MF_STRING | if st.master_muted { MF_CHECKED } else { MF_UNCHECKED },
+        CMD_MUTE,
+        w!("Muet master (Ctrl+Alt+M)"),
+    );
+    let _ = AppendMenuW(
+        menu,
+        MF_STRING | if st.isolated { MF_CHECKED } else { MF_UNCHECKED },
+        CMD_ISOLATE,
+        w!("Isolation anti-écho"),
+    );
+
+    if !st.profiles.is_empty() {
+        if let Ok(sub) = CreatePopupMenu() {
+            for (i, name) in st.profiles.iter().enumerate() {
+                let checked = st.active_profile.as_deref() == Some(name.as_str());
+                let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+                let _ = AppendMenuW(
+                    sub,
+                    MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED },
+                    CMD_PROFILE_BASE + i,
+                    PCWSTR(wide.as_ptr()),
+                );
+            }
+            let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("Profils"));
+        }
+    }
+
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, w!("Quitter"));
+
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
     let _ = SetForegroundWindow(hwnd);
     let flags = TPM_RIGHTBUTTON.0 | TPM_BOTTOMALIGN.0 | TPM_LEFTALIGN.0;
     let _ = TrackPopupMenuEx(menu, flags, pt.x, pt.y, hwnd, None);
-    // Nécessaire pour que le menu se ferme correctement au clic ailleurs.
     let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
     let _ = DestroyMenu(menu);
 }
@@ -328,15 +469,18 @@ unsafe extern "system" fn wnd_proc(
 ) -> LRESULT {
     let taskbar_msg = TASKBAR_CREATED_MSG.load(Ordering::Relaxed);
     if taskbar_msg != 0 && msg == taskbar_msg {
-        // L'explorateur a redémarré : l'icône a disparu, on la recrée et on
-        // retire à nouveau de la barre des tâches la fenêtre réduite.
         add_icon(hwnd);
-        if let Some((_, _, main_hwnd)) = ACTION_SINK.get() {
+        if let Some((_, _, main_hwnd, _)) = ACTION_SINK.get() {
             let main = *main_hwnd;
-            if main != 0 && unsafe { IsIconic(HWND(main as _)) }.as_bool() {
+            if main != 0 && IsIconic(HWND(main as _)).as_bool() {
                 hide_from_taskbar(main);
             }
         }
+        return LRESULT(0);
+    }
+    let activate_msg = ACTIVATE_MSG.load(Ordering::Relaxed);
+    if activate_msg != 0 && msg == activate_msg {
+        send_action(TrayAction::Show);
         return LRESULT(0);
     }
     match msg {
@@ -349,10 +493,45 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        TRAY_UPDATE_TIP_MSG => {
+            update_tip(hwnd);
+            LRESULT(0)
+        }
+        TRAY_HOTKEY_SYNC_MSG => {
+            sync_hotkey(hwnd);
+            LRESULT(0)
+        }
+        WM_HOTKEY => {
+            if wparam.0 as i32 == HOTKEY_MUTE_ID {
+                send_action(TrayAction::ToggleMasterMute);
+            }
+            LRESULT(0)
+        }
+        WM_QUERYENDSESSION => {
+            // Autorise toujours l'arrêt/déconnexion Windows sans bloquer.
+            LRESULT(1)
+        }
+        WM_ENDSESSION => {
+            if wparam.0 != 0 {
+                send_action(TrayAction::Quit);
+            }
+            LRESULT(0)
+        }
         WM_COMMAND => {
-            match wparam.0 & 0xFFFF {
+            let cmd = wparam.0 & 0xFFFF;
+            match cmd {
                 CMD_SHOW => send_action(TrayAction::Show),
+                CMD_MUTE => send_action(TrayAction::ToggleMasterMute),
+                CMD_ISOLATE => send_action(TrayAction::ToggleIsolation),
                 CMD_QUIT => send_action(TrayAction::Quit),
+                c if c >= CMD_PROFILE_BASE => {
+                    let idx = c - CMD_PROFILE_BASE;
+                    if let Some((_, _, _, st)) = ACTION_SINK.get() {
+                        if let Some(name) = st.lock().profiles.get(idx).cloned() {
+                            send_action(TrayAction::SelectProfile(name));
+                        }
+                    }
+                }
                 _ => {}
             }
             LRESULT(0)
@@ -370,8 +549,6 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
-/// Construit l'icône de la zone de notification à partir du pixel art de
-/// l'application (bitmap 32 bits avec canal alpha).
 unsafe fn make_tray_icon() -> Option<HICON> {
     let size = icon::SIZE as i32;
     let hdc = GetDC(None);
@@ -379,7 +556,7 @@ unsafe fn make_tray_icon() -> Option<HICON> {
     bmi.bmiHeader = BITMAPINFOHEADER {
         biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
         biWidth: size,
-        biHeight: -size, // hauteur négative : lignes de haut en bas
+        biHeight: -size,
         biPlanes: 1,
         biBitCount: 32,
         biCompression: BI_RGB.0,
@@ -402,7 +579,6 @@ unsafe fn make_tray_icon() -> Option<HICON> {
         let _ = DeleteObject(HGDIOBJ(color.0));
         return None;
     }
-    // RGBA -> BGRA prémultiplié (format attendu par les icônes 32 bits).
     let src = icon::rgba();
     let dst = bits as *mut u8;
     for i in 0..(src.len() / 4) {
@@ -413,8 +589,7 @@ unsafe fn make_tray_icon() -> Option<HICON> {
         *dst.add(o + 2) = ((r as u16 * a as u16 + 127) / 255) as u8;
         *dst.add(o + 3) = a;
     }
-    // Masque monochrome vide (l'alpha du bitmap couleur fait le détourage).
-    let mask_bytes = vec![0u8; (((size * 1 + 15) / 16) * 2 * size) as usize];
+    let mask_bytes = vec![0u8; (((size + 15) / 16) * 2 * size) as usize];
     let mask = CreateBitmap(size, size, 1, 1, Some(mask_bytes.as_ptr().cast()));
     let info = ICONINFO {
         fIcon: true.into(),

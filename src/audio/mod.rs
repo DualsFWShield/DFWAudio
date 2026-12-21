@@ -3,8 +3,12 @@
 pub mod capture;
 pub mod devices;
 pub mod format;
+pub mod hotplug;
+pub mod isolation;
 pub mod output;
+pub mod sessions;
 pub mod system_volume;
+pub mod volume;
 
 use windows::core::HRESULT;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};

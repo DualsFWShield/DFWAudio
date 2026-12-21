@@ -2,10 +2,8 @@
 //! graphe d'égalisation, logo.
 
 use super::theme::*;
-use crate::filter::{
-    response_curve, ChainParams, HIGH_SHELF_HZ, LOW_SHELF_HZ, MID_PEAK_HZ,
-};
-use crate::hub::SAMPLE_RATE;
+use crate::audio::volume::{gain_to_db, master_slider_to_gain, output_slider_to_gain};
+use crate::filter::{response_curve, ChainParams};
 use egui::{
     pos2, vec2, Align2, Button, Color32, CornerRadius, CursorIcon, FontId, Frame, Label, Mesh, Pos2,
     Rect, Response, RichText, Sense, Shape, Stroke, TextWrapMode, Ui,
@@ -252,59 +250,6 @@ pub fn slider(
     resp
 }
 
-/// Barre de progression cliquable/glissable pour la lecture d'un fichier.
-/// Retourne `(preview, commit)` : `preview` pendant le glissement, `commit`
-/// au relâchement (ou au clic).
-pub fn seek_bar(
-    ui: &mut Ui,
-    frac: f64,
-    accent: Color32,
-    height: f32,
-) -> (Response, Option<f64>, Option<f64>) {
-    let width = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click_and_drag());
-    let pad = 7.0;
-    let left = rect.left() + pad;
-    let right = rect.right() - pad;
-    let usable = (right - left).max(1.0);
-    let frac_at = |x: f32| (((x - left) / usable) as f64).clamp(0.0, 1.0);
-
-    let pointer_down = resp.is_pointer_button_down_on();
-    let pointer_frac = ui
-        .ctx()
-        .pointer_interact_pos()
-        .map(|pos| frac_at(pos.x));
-    let preview = if pointer_down { pointer_frac } else { None };
-    let commit = if resp.drag_stopped() || resp.clicked() {
-        pointer_frac
-    } else {
-        None
-    };
-
-    let show = (preview.unwrap_or(frac).clamp(0.0, 1.0)) as f32;
-    if ui.is_rect_visible(rect) {
-        let p = ui.painter_at(rect);
-        let cy = rect.center().y;
-        let rail = Rect::from_min_max(pos2(left, cy - 3.0), pos2(right, cy + 3.0));
-        p.rect_filled(rail, CornerRadius::same(3), Color32::from_rgb(0x27, 0x30, 0x3E));
-        let kx = left + show * usable;
-        if show > 0.0005 {
-            p.rect_filled(
-                Rect::from_min_max(pos2(left, cy - 3.0), pos2(kx, cy + 3.0)),
-                CornerRadius::same(3),
-                accent,
-            );
-        }
-        if resp.hovered() || pointer_down {
-            p.circle_filled(pos2(kx, cy), 10.0, alpha(accent, 40));
-        }
-        p.circle_filled(pos2(kx, cy), 6.0, Color32::WHITE);
-        p.circle_stroke(pos2(kx, cy), 6.0, Stroke::new(2.0_f32, accent));
-    }
-    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-    (resp, preview, commit)
-}
-
 // ---------------------------------------------------------------- Mesures
 
 fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
@@ -438,7 +383,7 @@ fn fmt_hz_short(v: f32) -> String {
     }
 }
 
-/// Courbe de réponse complète de la sortie (passe-haut, EQ 3 bandes, passe-bas).
+/// Courbe de réponse complète de la sortie (passe-haut, EQ 5 bandes, passe-bas).
 pub fn eq_graph(ui: &mut Ui, params: &ChainParams, accent: Color32, height: f32) -> Response {
     let width = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
@@ -533,7 +478,7 @@ pub fn eq_graph(ui: &mut Ui, params: &ChainParams, accent: Color32, height: f32)
             Stroke::new(1.0_f32, alpha(WARN, 170)),
         );
         p.text(
-            pos2(x + 5.0, plot.bottom() - 8.0),
+            pos2((x + 5.0).min(plot.right() - 55.0), plot.bottom() - 8.0),
             Align2::LEFT_CENTER,
             format!("HPF {}", fmt_hz_short(params.hpf_hz)),
             FontId::proportional(9.5),
@@ -546,9 +491,14 @@ pub fn eq_graph(ui: &mut Ui, params: &ChainParams, accent: Color32, height: f32)
             [pos2(x, plot.top()), pos2(x, plot.bottom())],
             Stroke::new(1.0_f32, alpha(VIOLET, 190)),
         );
+        let align_left = x < plot.left() + 70.0;
         p.text(
-            pos2(x - 5.0, plot.bottom() - 8.0),
-            Align2::RIGHT_CENTER,
+            pos2(if align_left { x + 5.0 } else { x - 5.0 }, plot.bottom() - 20.0),
+            if align_left {
+                Align2::LEFT_CENTER
+            } else {
+                Align2::RIGHT_CENTER
+            },
             format!("LPF {}", fmt_hz_short(params.lpf_hz)),
             FontId::proportional(9.5),
             lighten(VIOLET, 0.2),
@@ -556,11 +506,8 @@ pub fn eq_graph(ui: &mut Ui, params: &ChainParams, accent: Color32, height: f32)
     }
 
     // Courbe + aire entre la courbe et la ligne 0 dB.
-    let curve = response_curve(params, SAMPLE_RATE as f32, 180);
-    let pts: Vec<Pos2> = curve
-        .iter()
-        .map(|(f, db)| pos2(fx(*f), fy(*db)))
-        .collect();
+    let curve = response_curve(params, crate::hub::SAMPLE_RATE as f32, 200);
+    let pts: Vec<Pos2> = curve.iter().map(|(f, db)| pos2(fx(*f), fy(*db))).collect();
     let y0 = fy(0.0);
     let mut mesh = Mesh::default();
     let fill = alpha(accent, 46);
@@ -580,28 +527,24 @@ pub fn eq_graph(ui: &mut Ui, params: &ChainParams, accent: Color32, height: f32)
     p.add(Shape::line(pts.clone(), Stroke::new(7.0_f32, alpha(accent, 26))));
     p.add(Shape::line(pts, Stroke::new(2.2_f32, accent)));
 
-    // Points de réglage de l'EQ.
-    let point = |freq: f32, db: f32, on: bool, label: &str| {
-        let pos = pos2(fx(freq), fy(db));
-        if on {
+    // 5 points de réglage de l'EQ.
+    for (i, band) in params.bands.iter().enumerate() {
+        let pos = pos2(fx(band.freq_hz), fy(band.gain_db));
+        if params.eq_on {
             p.circle_filled(pos, 5.5, BG);
             p.circle_filled(pos, 3.8, accent);
         } else {
             p.circle_filled(pos, 3.0, DIM);
         }
-        let color = if on { TEXT } else { DIM };
-        let ly = (pos.y - 15.0).max(plot.top() + 6.0);
+        let ly = (pos.y - 14.0).max(plot.top() + 6.0);
         p.text(
             pos2(pos.x, ly),
             Align2::CENTER_CENTER,
-            label,
-            FontId::proportional(10.0),
-            color,
+            format!("B{}", i + 1),
+            FontId::proportional(9.5),
+            if params.eq_on { TEXT } else { DIM },
         );
-    };
-    point(LOW_SHELF_HZ, params.low_gain_db, params.eq_on, "Grave");
-    point(MID_PEAK_HZ, params.mid_gain_db, params.eq_on, "Médium");
-    point(HIGH_SHELF_HZ, params.high_gain_db, params.eq_on, "Aigu");
+    }
 
     resp
 }
@@ -648,11 +591,17 @@ pub fn fmt_db(v: f32) -> String {
     }
 }
 
-pub fn fmt_gain(gain: f32) -> String {
-    if gain <= 0.0005 {
-        "−∞ dB".to_string()
-    } else {
-        fmt_db(20.0 * gain.log10())
+pub fn fmt_gain(slider_val: f32) -> String {
+    match gain_to_db(output_slider_to_gain(slider_val)) {
+        Some(db) => fmt_db(db),
+        None => "−∞ dB".to_string(),
+    }
+}
+
+pub fn fmt_master_db(slider_val: f32) -> String {
+    match gain_to_db(master_slider_to_gain(slider_val)) {
+        Some(db) => fmt_db(db),
+        None => "−∞ dB".to_string(),
     }
 }
 
@@ -669,15 +618,5 @@ pub fn fmt_ms(v: f32) -> String {
         format!("{:.1} ms", v).replace('.', ",")
     } else {
         format!("{:.0} ms", v)
-    }
-}
-
-pub fn fmt_time(frames: u64) -> String {
-    let secs = frames / SAMPLE_RATE as u64;
-    let (h, m, s) = (secs / 3600, (secs % 3600) / 60, secs % 60);
-    if h > 0 {
-        format!("{h}:{m:02}:{s:02}")
-    } else {
-        format!("{m}:{s:02}")
     }
 }
