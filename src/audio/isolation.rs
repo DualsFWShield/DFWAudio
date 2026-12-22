@@ -137,7 +137,19 @@ pub enum IsolationStatus {
 /// Choisit le meilleur périphérique « puits » parmi les sorties actives de Windows
 /// qui ne sont PAS utilisées comme sorties actives par DFW Audio Router.
 pub fn pick_sink_candidate(render: &[DeviceInfo], active_output_ids: &[String]) -> Option<SinkCandidate> {
-    // Priorité 1 : un câble/périphérique virtuel inutilisé par DFW.
+    // Priorité 0 : un câble virtuel géré par DFW Audio Router inutilisé.
+    if let Some(d) = render.iter().find(|d| {
+        d.is_virtual
+            && !active_output_ids.contains(&d.id)
+            && d.name.to_lowercase().contains("dfw")
+    }) {
+        return Some(SinkCandidate {
+            device_id: d.id.clone(),
+            name: d.short_name(),
+            is_virtual: true,
+        });
+    }
+    // Priorité 1 : tout autre câble/périphérique virtuel inutilisé par DFW.
     if let Some(d) = render
         .iter()
         .find(|d| d.is_virtual && !active_output_ids.contains(&d.id))
@@ -313,5 +325,47 @@ impl Drop for IsolationManager {
             let flag = AtomicBool::new(false);
             self.restore(&flag);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_dev(id: &str, name: &str, is_virtual: bool) -> DeviceInfo {
+        DeviceInfo {
+            id: id.into(),
+            name: name.into(),
+            display_name: name.into(),
+            role_name: None,
+            adapter_name: None,
+            is_default: false,
+            is_virtual,
+            format: None,
+            max_format: None,
+            supported_rates: Vec::new(),
+            supported_bits: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn pick_sink_prefers_dfw_virtual_then_other_virtual_then_physical() {
+        let render = vec![
+            mk_dev("phys", "Casque (Realtek)", false),
+            mk_dev("vb", "CABLE Input (VB-Audio Virtual Cable)", true),
+            mk_dev("dfw", "DFW Audio", true),
+        ];
+        assert_eq!(pick_sink_candidate(&render, &[]).unwrap().device_id, "dfw");
+        assert_eq!(
+            pick_sink_candidate(&render, &["dfw".into()]).unwrap().device_id,
+            "vb"
+        );
+        assert_eq!(
+            pick_sink_candidate(&render, &["dfw".into(), "vb".into()])
+                .unwrap()
+                .device_id,
+            "phys"
+        );
+        assert!(pick_sink_candidate(&render, &["dfw".into(), "vb".into(), "phys".into()]).is_none());
     }
 }

@@ -149,9 +149,42 @@ pub fn is_virtual_name(name: &str) -> bool {
         "blackhole",
         "soundflower",
         "dante",
+        "dfw audio",
+        "dfw virtual",
     ]
     .iter()
     .any(|k| n.contains(k))
+}
+
+/// Vérifie si `dev` correspond à un câble virtuel géré (nom de produit USB).
+pub fn device_matches_cable_name(dev: &DeviceInfo, cable_name: &str) -> bool {
+    let needle = cable_name.trim().to_lowercase();
+    if needle.is_empty() {
+        return false;
+    }
+    if dev.display_name.trim().eq_ignore_ascii_case(&needle)
+        || dev.name.trim().eq_ignore_ascii_case(&needle)
+    {
+        return true;
+    }
+    if let Some(adapter) = &dev.adapter_name {
+        if adapter.trim().eq_ignore_ascii_case(&needle) {
+            return true;
+        }
+    }
+    dev.name.to_lowercase().contains(&format!("({needle})"))
+}
+
+/// Marque comme virtuels les endpoints Windows appartenant aux câbles USB Audio 2.0 gérés.
+pub fn mark_managed_virtual_devices(devices: &mut [DeviceInfo], cable_names: &[String]) {
+    if cable_names.is_empty() {
+        return;
+    }
+    for dev in devices.iter_mut() {
+        if !dev.is_virtual && cable_names.iter().any(|c| device_matches_cable_name(dev, c)) {
+            dev.is_virtual = true;
+        }
+    }
 }
 
 fn is_generic_role(s: &str) -> bool {
@@ -689,5 +722,21 @@ mod tests {
         assert_eq!(devs[1].max_format, Some(cur));
         assert!(devs[1].supported_rates.is_empty());
         assert!(devs[1].supported_bits.is_empty());
+    }
+
+    #[test]
+    fn marks_managed_virtual_cables_accurately() {
+        let mut devs = vec![
+            mk("Haut-parleurs (Jeux)", Some("Haut-parleurs"), Some("Jeux")),
+            mk("Haut-parleurs (Sound Blaster GS5)", Some("Haut-parleurs"), Some("Sound Blaster GS5")),
+            mk("DFW Audio", Some("Haut-parleurs"), Some("DFW Audio")),
+        ];
+        compute_display_names(&mut devs);
+        mark_managed_virtual_devices(&mut devs, &["Jeux".to_string(), "DFW Audio".to_string()]);
+        assert!(devs[0].is_virtual);
+        assert!(!devs[1].is_virtual);
+        assert!(devs[2].is_virtual);
+        assert!(device_matches_cable_name(&devs[0], "jeux"));
+        assert!(!device_matches_cable_name(&devs[1], "jeux"));
     }
 }

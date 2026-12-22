@@ -7,7 +7,7 @@ mod theme;
 mod widgets;
 
 use crate::audio::capture::CaptureTarget;
-use crate::audio::devices::DeviceInfo;
+use crate::audio::devices::{device_matches_cable_name, DeviceInfo};
 use crate::audio::isolation::IsolationStatus;
 use crate::audio::output::{LatencyMode, StreamMode, TestSignal, MAX_GAIN};
 use crate::audio::sessions::pretty_exe_name;
@@ -31,6 +31,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 use theme::*;
+use dfw_virtual_cables::embedded::{CableRunMode, ServiceState, StatusTone};
 use widgets::*;
 
 enum UpdateCheckState {
@@ -45,6 +46,7 @@ pub struct App {
     core: AppCore,
     smooth_peaks: HashMap<String, f32>,
     manual_exe_input: String,
+    new_cable_name: String,
     alias_edits: HashMap<String, String>,
     new_profile_name: String,
 
@@ -72,6 +74,7 @@ impl App {
             core,
             smooth_peaks: HashMap::new(),
             manual_exe_input: String::new(),
+            new_cable_name: String::new(),
             alias_edits: HashMap::new(),
             new_profile_name: String::new(),
             show_diagnostics: false,
@@ -92,6 +95,7 @@ impl App {
         let main_hwnd = crate::tray::find_main_window();
         if main_hwnd != 0 {
             crate::tray::set_main_window(main_hwnd);
+            core.virtual_cables.set_main_window(main_hwnd);
         }
         // Complète l'énumération (entrées + capacités matérielles) en arrière-plan
         // sans interrompre les sorties audio déjà actives.
@@ -102,6 +106,7 @@ impl App {
             core,
             smooth_peaks: HashMap::new(),
             manual_exe_input: String::new(),
+            new_cable_name: String::new(),
             alias_edits: HashMap::new(),
             new_profile_name: String::new(),
             show_diagnostics: false,
@@ -121,6 +126,7 @@ impl App {
             if found != 0 {
                 self.main_hwnd = found;
                 crate::tray::set_main_window(found);
+                self.core.virtual_cables.set_main_window(found);
             }
         }
 
@@ -612,6 +618,17 @@ impl App {
 
     fn isolation_card(&mut self, ui: &mut Ui) {
         let status = self.core.isolation.status(&self.core.render, &self.core.order);
+        let vc_driver_ready = self.core.virtual_cables.snapshot().driver_installed;
+        let show_cable_shortcut = matches!(
+            &status,
+            IsolationStatus::AlreadyIsolated {
+                is_virtual: false,
+                ..
+            } | IsolationStatus::DoublePlaybackRisk {
+                suggested_sink: None,
+                ..
+            }
+        );
         let (accent, title, body, action) = match &status {
             IsolationStatus::AlreadyIsolated {
                 sink_name,
@@ -636,22 +653,38 @@ impl App {
                 suggested_sink,
                 ..
             } => {
-                let text = match suggested_sink {
-                    Some(s) => format!(
-                        "« {default_name} » est la sortie par défaut Windows ET une sortie DFW → double lecture. Cliquez pour isoler via « {} »{}.",
-                        s.name,
-                        if s.is_virtual { "" } else { " (mis en muet)" }
-                    ),
-                    None => format!(
-                        "« {default_name} » reçoit le son brut ET traité. Ajoutez une sortie virtuelle (VB-Cable) ou laissez une sortie inutilisée."
-                    ),
-                };
-                (
-                    WARN,
-                    "Double lecture détectée",
-                    text,
-                    suggested_sink.as_ref().map(|_| ("Isoler", true)),
-                )
+                let use_dfw_cable = vc_driver_ready
+                    && suggested_sink
+                        .as_ref()
+                        .map(|s| !s.is_virtual)
+                        .unwrap_or(true);
+                if use_dfw_cable {
+                    (
+                        WARN,
+                        "Double lecture détectée",
+                        format!(
+                            "« {default_name} » est la sortie par défaut Windows ET une sortie DFW → double lecture. Cliquez pour créer et isoler via le câble virtuel « DFW Audio »."
+                        ),
+                        Some(("Isoler", true)),
+                    )
+                } else {
+                    let text = match suggested_sink {
+                        Some(s) => format!(
+                            "« {default_name} » est la sortie par défaut Windows ET une sortie DFW → double lecture. Cliquez pour isoler via « {} »{}.",
+                            s.name,
+                            if s.is_virtual { "" } else { " (mis en muet)" }
+                        ),
+                        None => format!(
+                            "« {default_name} » reçoit le son brut ET traité. Installez le câble virtuel intégré dans « Sources & Applis »."
+                        ),
+                    };
+                    (
+                        WARN,
+                        "Double lecture détectée",
+                        text,
+                        suggested_sink.as_ref().map(|_| ("Isoler", true)),
+                    )
+                }
             }
             IsolationStatus::NoDefaultDevice => (
                 DIM,
@@ -662,6 +695,7 @@ impl App {
         };
 
         let mut clicked_action = false;
+        let mut open_cables = false;
         Frame::new()
             .fill(alpha(accent, 18))
             .stroke(Stroke::new(1.0_f32, alpha(accent, 120)))
@@ -680,9 +714,18 @@ impl App {
                     }
                 });
                 ui.add(Label::new(RichText::new(body).size(10.0).color(MUTED)).wrap());
+                if show_cable_shortcut && !matches!(self.core.view, ActiveView::Sources) {
+                    ui.add_space(3.0);
+                    if small_chip(ui, "+ Câble virtuel DFW", false, VIOLET).clicked() {
+                        open_cables = true;
+                    }
+                }
             });
         if clicked_action {
             self.core.toggle_isolation(false);
+        }
+        if open_cables {
+            self.core.view = ActiveView::Sources;
         }
     }
 
@@ -1113,6 +1156,12 @@ impl App {
             ..
         } = self.core.isolation.status(&self.core.render, &self.core.order)
         {
+            let vc_driver_ready = self.core.virtual_cables.snapshot().driver_installed;
+            let use_dfw_cable = vc_driver_ready
+                && suggested_sink
+                    .as_ref()
+                    .map(|s| !s.is_virtual)
+                    .unwrap_or(true);
             let mut click_iso = false;
             card(WARN, true).inner_margin(14).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -1127,7 +1176,7 @@ impl App {
                         ui.add(
                             Label::new(
                                 RichText::new(format!(
-                                    "Windows continue d'envoyer le son brut vers « {default_name} » pendant que DFW Audio Router diffuse sa version traitée dessus. Pour entendre uniquement le son traité, basculez la sortie par défaut Windows sur un câble virtuel (ex. Patchd Desktop / VB-Cable) ou une sortie physique secondaire mise en muet."
+                                    "Windows continue d'envoyer le son brut vers « {default_name} » pendant que DFW Audio Router diffuse sa version traitée dessus. Pour entendre uniquement le son traité, créez le câble virtuel intégré ci-dessous (sans pilote audio custom) ou basculez vers une sortie secondaire mise en muet."
                                 ))
                                 .size(11.5)
                                 .color(MUTED),
@@ -1135,7 +1184,13 @@ impl App {
                             .wrap(),
                         );
                     });
-                    if let Some(sink) = &suggested_sink {
+                    if use_dfw_cable {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if chip(ui, "Créer et isoler via « DFW Audio »", true, WARN).clicked() {
+                                click_iso = true;
+                            }
+                        });
+                    } else if let Some(sink) = &suggested_sink {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if chip(ui, format!("Isoler via {}", sink.name), true, WARN).clicked() {
                                 click_iso = true;
@@ -1327,6 +1382,11 @@ impl App {
 
         ui.add_space(10.0);
 
+        // --- Câbles virtuels intégrés (USB Audio Class 2.0 via usbip-win2)
+        self.virtual_cables_card(ui);
+
+        ui.add_space(10.0);
+
         // --- Entrées virtuelles, micros et loopbacks
         card(VIOLET, false).inner_margin(14).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1361,6 +1421,317 @@ impl App {
                 self.core.add_endpoint_route(t);
             }
         });
+    }
+
+    fn virtual_cables_card(&mut self, ui: &mut Ui) {
+        let snap = self.core.virtual_cables.snapshot();
+        let tone_color = |t: StatusTone| match t {
+            StatusTone::Ok => OK,
+            StatusTone::Pending => WARN,
+            StatusTone::Error => DANGER,
+        };
+        let active_iso_id = self
+            .core
+            .isolation
+            .active_sink()
+            .map(|s| s.device_id.clone());
+
+        let mut create_name: Option<(String, bool)> = None;
+        let mut remove_cable: Option<(String, String)> = None;
+        let mut isolate_id: Option<String> = None;
+        let mut add_input_id: Option<String> = None;
+        let mut do_download = false;
+        let mut do_refresh = false;
+        let mut do_resync = false;
+        let mut do_install_svc = false;
+        let mut do_start_svc = false;
+        let mut do_uninstall_svc = false;
+
+        card(VIOLET, !snap.cables.is_empty()).inner_margin(14).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                section_label(ui, "Câbles virtuels intégrés (USB Audio 2.0)");
+                let (mode_lbl, mode_col) = match snap.run_mode {
+                    CableRunMode::Service => ("Service Windows", OK),
+                    CableRunMode::OnDemand => ("À la demande", ACCENT),
+                };
+                badge(ui, mode_lbl, mode_col);
+                if snap.driver_installed {
+                    badge(ui, "usbip-win2 OK", OK);
+                } else {
+                    badge(ui, "Pilote usbip-win2 requis", WARN);
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if small_chip(ui, "Actualiser", false, VIOLET).clicked() {
+                        do_refresh = true;
+                    }
+                    if snap.driver_installed && !snap.cables.is_empty() {
+                        if small_chip(ui, "Resynchroniser", false, ACCENT).clicked() {
+                            do_resync = true;
+                        }
+                    }
+                });
+            });
+
+            ui.label(
+                RichText::new("Crée des câbles audio virtuels 24 bits · 48 kHz sans pilote audio custom, via usbip-win2 et le pilote USB Audio 2.0 natif de Windows.")
+                    .size(11.0)
+                    .color(DIM),
+            );
+
+            if let Some(msg) = &snap.busy_message {
+                ui.add_space(3.0);
+                badge(ui, msg.clone(), WARN);
+            }
+            if let Some((tone, text)) = &snap.sync_status {
+                ui.add_space(2.0);
+                ui.label(RichText::new(text).size(10.5).color(tone_color(*tone)));
+            }
+            if !snap.server_error.is_empty() {
+                ui.add_space(2.0);
+                ui.add(
+                    Label::new(RichText::new(&snap.server_error).size(10.5).color(DANGER)).wrap(),
+                );
+            }
+
+            if !snap.driver_installed {
+                ui.add_space(6.0);
+                Frame::new()
+                    .fill(alpha(WARN, 18))
+                    .stroke(Stroke::new(1.0_f32, alpha(WARN, 110)))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new("Le transport usbip-win2 n'est pas encore installé sur ce PC.")
+                                .size(11.5)
+                                .color(lighten(WARN, 0.2))
+                                .strong(),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if !snap.driver_busy {
+                                if chip(ui, "Télécharger et installer usbip-win2", true, WARN).clicked()
+                                {
+                                    do_download = true;
+                                }
+                            } else {
+                                badge(ui, "Téléchargement en cours…", WARN);
+                            }
+                            if small_chip(ui, "Vérifier", false, OK).clicked() {
+                                do_refresh = true;
+                            }
+                        });
+                        if let Some((tone, notice)) = &snap.driver_notice {
+                            ui.add_space(3.0);
+                            ui.add(
+                                Label::new(RichText::new(notice).size(10.5).color(tone_color(*tone)))
+                                    .wrap(),
+                            );
+                        }
+                    });
+            } else if let Some((tone, notice)) = &snap.driver_notice {
+                ui.add_space(4.0);
+                ui.add(Label::new(RichText::new(notice).size(10.5).color(tone_color(*tone))).wrap());
+            }
+
+            ui.add_space(8.0);
+            let has_dfw_iso = snap
+                .cables
+                .iter()
+                .any(|c| c.name.eq_ignore_ascii_case("DFW Audio"));
+            let controls_enabled = snap.driver_installed && snap.busy_message.is_none();
+
+            if !has_dfw_iso {
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_enabled_ui(controls_enabled, |ui| {
+                        if chip(
+                            ui,
+                            "+ Créer câble d'isolation « DFW Audio »",
+                            true,
+                            VIOLET,
+                        )
+                        .clicked()
+                        {
+                            create_name = Some(("DFW Audio".to_string(), true));
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+            }
+
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Nouveau câble :").size(11.0).color(MUTED));
+                let edit = ui.add_enabled(
+                    controls_enabled,
+                    egui::TextEdit::singleline(&mut self.new_cable_name)
+                        .desired_width(200.0)
+                        .hint_text("ex. Jeux, Discord…"),
+                );
+                let enter_pressed = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let clicked = ui
+                    .add_enabled_ui(controls_enabled, |ui| small_chip(ui, "+ Créer", true, VIOLET))
+                    .inner
+                    .clicked();
+                if (clicked || enter_pressed) && !self.new_cable_name.trim().is_empty() {
+                    create_name = Some((self.new_cable_name.trim().to_string(), false));
+                    self.new_cable_name.clear();
+                }
+            });
+
+            if !snap.cables.is_empty() {
+                ui.add_space(8.0);
+                for cable in &snap.cables {
+                    let render_match = self
+                        .core
+                        .render
+                        .iter()
+                        .find(|d| device_matches_cable_name(d, &cable.name))
+                        .map(|d| d.id.clone());
+                    let capture_match = self
+                        .core
+                        .capture
+                        .iter()
+                        .find(|d| device_matches_cable_name(d, &cable.name))
+                        .map(|d| d.id.clone());
+                    let is_iso_sink = render_match
+                        .as_ref()
+                        .map(|id| active_iso_id.as_deref() == Some(id.as_str()))
+                        .unwrap_or(false);
+
+                    Frame::new()
+                        .fill(alpha(VIOLET, 14))
+                        .stroke(Stroke::new(1.0_f32, alpha(VIOLET, 80)))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                let (dot, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+                                ui.painter().circle_filled(dot.center(), 3.5, VIOLET);
+                                ui.label(
+                                    RichText::new(&cable.name)
+                                        .size(12.5)
+                                        .color(TEXT)
+                                        .strong(),
+                                );
+                                badge(ui, "24b · 48 kHz", VIOLET);
+                                ui.label(
+                                    RichText::new(format!("1-{}", cable.id))
+                                        .size(10.0)
+                                        .color(DIM)
+                                        .monospace(),
+                                );
+                                if is_iso_sink {
+                                    badge(ui, "puits actif", OK);
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if small_chip(ui, "Supprimer", false, DANGER).clicked() {
+                                        remove_cable =
+                                            Some((cable.serial.clone(), cable.name.clone()));
+                                    }
+                                    if let Some(cid) = capture_match.clone() {
+                                        if small_chip(ui, "+ Router entrée", false, OK).clicked() {
+                                            add_input_id = Some(cid);
+                                        }
+                                    }
+                                    if let Some(rid) = render_match.clone() {
+                                        if !is_iso_sink
+                                            && !self.core.order.contains(&rid)
+                                            && small_chip(ui, "Isoler dessus", false, ACCENT)
+                                                .clicked()
+                                        {
+                                            isolate_id = Some(rid);
+                                        }
+                                    }
+                                });
+                            });
+                        });
+                    ui.add_space(3.0);
+                }
+            }
+
+            if snap.driver_installed {
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Service Windows : garde les câbles actifs dès le démarrage sans demande UAC.")
+                            .size(10.5)
+                            .color(DIM),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        match (snap.service_state, snap.run_mode) {
+                            (ServiceState::NotInstalled, _) => {
+                                if small_chip(ui, "Installer le service", false, OK).clicked() {
+                                    do_install_svc = true;
+                                }
+                            }
+                            (ServiceState::Stopped, _) => {
+                                if small_chip(ui, "Désinstaller", false, DANGER).clicked() {
+                                    do_uninstall_svc = true;
+                                }
+                                if small_chip(ui, "Démarrer le service", true, OK).clicked() {
+                                    do_start_svc = true;
+                                }
+                            }
+                            (ServiceState::Running, CableRunMode::Service) => {
+                                if small_chip(ui, "Désinstaller le service", false, DANGER)
+                                    .clicked()
+                                {
+                                    do_uninstall_svc = true;
+                                }
+                                badge(ui, "Actif au démarrage", OK);
+                            }
+                            (ServiceState::Running, CableRunMode::OnDemand) => {
+                                if small_chip(ui, "Désinstaller", false, DANGER).clicked() {
+                                    do_uninstall_svc = true;
+                                }
+                                badge(ui, "Service actif (externe)", WARN);
+                            }
+                            (ServiceState::Pending, _) => {
+                                badge(ui, "Transition…", WARN);
+                            }
+                        }
+                    });
+                });
+            }
+        });
+
+        if do_download {
+            self.core.virtual_cables.download_and_install_driver();
+        }
+        if do_refresh {
+            self.core.virtual_cables.refresh_environment();
+            self.core.request_devices(true, false);
+        }
+        if do_resync {
+            self.core.virtual_cables.resync();
+        }
+        if let Some((name, auto_iso)) = create_name {
+            self.core.create_virtual_cable(name, auto_iso);
+        }
+        if let Some((serial, name)) = remove_cable {
+            self.core.delete_virtual_cable(&serial, &name);
+        }
+        if let Some(rid) = isolate_id {
+            self.core.isolate_on_device_id(&rid, false);
+        }
+        if let Some(cid) = add_input_id {
+            self.core
+                .add_endpoint_route(CaptureTarget::Input { device_id: cid });
+        }
+        if do_install_svc {
+            self.core.virtual_cables.install_service();
+        }
+        if do_start_svc {
+            self.core.virtual_cables.start_service();
+        }
+        if do_uninstall_svc {
+            self.core.virtual_cables.uninstall_service();
+        }
     }
 
     fn failed_view(&mut self, ui: &mut Ui, id: &str) {

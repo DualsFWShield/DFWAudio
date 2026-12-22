@@ -1,0 +1,42 @@
+[package]
+name = "dfw-virtual-cables"
+version = "0.2.0"
+edition = "2024"
+description = "Câbles audio virtuels USB Audio Class 2.0 (USB/IP) pour DFW Audio Router"
+license = "MIT"
+publish = false
+
+[lib]
+name = "dfw_virtual_cables"
+path = "src/lib.rs"
+
+[dependencies]
+serde_json = "1"
+socket2 = { version = "0.5", features = ["all"] }
+toml_edit = { version = "0.25.17", default-features = false, features = ["parse", "display"] }
+
+[target."cfg(not(windows))".dependencies]
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
+    "Win32_System_Com",
+    "Win32_Networking_WinHttp",
+    "Win32_Security_Cryptography",
+    "Win32_Media",
+    "Win32_Security",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_SystemInformation",
+    "Win32_System_Time",
+    "Win32_System_Services",
+    "Win32_System_Pipes",
+    "Win32_System_IO",
+    "Win32_System_Registry",
+    "Win32_Storage_FileSystem",
+    "Win32_Security_Authorization",
+] }

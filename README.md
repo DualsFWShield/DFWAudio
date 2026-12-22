@@ -1,10 +1,10 @@
 # DFW Audio Router
 
-Routeur audio natif **Windows 11** 100 % live : capturez **Tout le PC**, des **applications individuelles** (Discord, Spotify, navigateur, jeux…), des **entrées virtuelles** (Patchd, VB-Cable, Voicemeeter…) ou un **loopback**, et aiguillez chaque flux vers une ou plusieurs sorties avec volume, EQ 5 bandes, crossover 20 Hz–20 kHz (12/24 dB/oct), balance, mono, limiteur doux, délai et polarité indépendants.
+Routeur audio natif **Windows 11** 100 % live : capturez **Tout le PC**, des **applications individuelles** (Discord, Spotify, navigateur, jeux…), des **câbles virtuels intégrés** (USB Audio Class 2.0 sans pilote audio custom, via `usbip-win2`) ou un **loopback**, et aiguillez chaque flux vers une ou plusieurs sorties avec volume, EQ 5 bandes, crossover 20 Hz–20 kHz (12/24 dB/oct), balance, mono, limiteur doux, délai et polarité indépendants.
 
 ## Installation
 
-- **Installeur Windows 11 (recommandé)** : téléchargez `DFW-Audio-Router-Setup-<version>.exe` depuis la page Releases (installation utilisateur sans UAC, raccourci Menu Démarrer, désinstalleur propre, option démarrage réduit en zone de notification).
+- **Installeur Windows 11 (recommandé)** : téléchargez `DFW-Audio-Router-Setup-<version>.exe` depuis la page Releases (installation utilisateur sans UAC, raccourci Menu Démarrer, désinstalleur propre, option démarrage réduit en zone de notification, et option cochée par défaut pour installer le câble virtuel **`DFW Audio`** via `usbip-win2` + service Windows — décochable et installable plus tard dans l'app).
 - **Portable** : téléchargez `dfw-audio.exe` et lancez-le directement.
 - **Depuis les sources** :
 
@@ -19,8 +19,9 @@ Le script Inno Setup se trouve dans [`installer/dfw-audio.iss`](installer/dfw-au
 Quand DFW Audio Router diffuse vers la sortie physique par défaut de Windows, Windows continue aussi d'envoyer le son brut des applications vers cette même sortie → écho / phasing.
 
 **Solution intégrée** : le bandeau **Isolation anti-écho** détecte automatiquement ce cas et bascule la sortie par défaut de Windows (via `IPolicyConfig`) vers un périphérique « puits » :
-1. en priorité un **câble virtuel** non utilisé par DFW (ex. `Patchd Desktop`, `VB-Cable`),
-2. sinon une **sortie physique secondaire** inutilisée (mise en muet pendant la session).
+1. en priorité le **câble virtuel intégré `DFW Audio`** (USB Audio 2.0, 24 bits · 48 kHz, créé depuis *Sources & Applis → Câbles virtuels intégrés* via le transport `usbip-win2`, sans pilote audio custom — service Windows optionnel pour démarrer sans UAC),
+2. sinon un autre **câble virtuel** non utilisé par DFW (ex. `Patchd Desktop`, `VB-Cable`),
+3. sinon une **sortie physique secondaire** inutilisée (mise en muet pendant la session).
 
 La sortie par défaut et l'état muet d'origine sont restaurés proprement à la fermeture (`Quitter` ou arrêt Windows).
 
@@ -37,7 +38,7 @@ La sortie par défaut et l'état muet d'origine sont restaurés proprement à la
 ## Tests
 
 ```powershell
-cargo test --lib
+cargo test --workspace --lib
 cargo run -- --self-test
 ```
 

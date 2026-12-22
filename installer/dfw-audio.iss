@@ -43,6 +43,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 Name: "autostart"; Description: "Lancer {#MyAppName} au démarrage de Windows (réduit en arrière-plan)"; GroupDescription: "Démarrage :"
+Name: "virtualcable"; Description: "Installer le câble virtuel « DFW Audio » (isolation anti-écho sans pilote audio custom, via usbip-win2 + service Windows)"; GroupDescription: "Câble virtuel (optionnel, installable plus tard dans l'app) :"
 
 [Files]
 Source: "..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
@@ -56,13 +57,24 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "DFWAudioRouter"; ValueData: """{app}\{#MyAppExeName}"" --minimized"; Tasks: autostart; Flags: uninsdeletevalue
 
 [Run]
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--vc-setup-default"; StatusMsg: "Installation du câble virtuel « DFW Audio » (usbip-win2 et service Windows)…"; Flags: runhidden waituntilterminated skipifsilent; Tasks: virtualcable
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
 
 [Code]
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   DataDir: String;
+  ExePath: String;
+  ErrorCode: Integer;
 begin
+  if CurUninstallStep = usUninstall then
+  begin
+    ExePath := ExpandConstant('{app}\{#MyAppExeName}');
+    if RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\DFWVirtualCables') and FileExists(ExePath) then
+    begin
+      ShellExec('runas', ExePath, '--vc-uninstall-service', '', SW_HIDE, ewWaitUntilTerminated, ErrorCode);
+    end;
+  end;
   if CurUninstallStep = usPostUninstall then
   begin
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'DFWAudioRouter');

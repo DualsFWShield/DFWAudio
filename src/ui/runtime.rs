@@ -5,8 +5,8 @@
 
 use crate::audio::capture::CaptureTarget;
 use crate::audio::devices::{
-    apply_capabilities, enumerate_devices_fast, probe_capabilities_by_id, DeviceCapabilities,
-    DeviceInfo, Flow,
+    apply_capabilities, device_matches_cable_name, enumerate_devices_fast,
+    mark_managed_virtual_devices, probe_capabilities_by_id, DeviceCapabilities, DeviceInfo, Flow,
 };
 use crate::audio::format::AudioFormat;
 use crate::audio::hotplug::{HotplugEvent, HotplugWatcher};
@@ -27,6 +27,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
+use dfw_virtual_cables::embedded::EmbeddedController;
 
 pub(super) const AUTOSAVE_DELAY: Duration = Duration::from_millis(700);
 pub(super) const APPS_POLL_INTERVAL: Duration = Duration::from_millis(1800);
@@ -114,6 +115,9 @@ pub(super) struct AppCore {
     pub(super) isolation: IsolationManager,
     pub(super) hotplug: Option<HotplugWatcher>,
     pub(super) tray: Option<Tray>,
+    pub(super) virtual_cables: Arc<EmbeddedController>,
+    last_vc_gen: u64,
+    pub(super) pending_isolate_cable: Option<String>,
 
     pub(super) render: Vec<DeviceInfo>,
     pub(super) capture: Vec<DeviceInfo>,
@@ -210,7 +214,8 @@ impl AppCore {
         }
 
         let tray = Some(Tray::start(wake_cb.clone(), main_hwnd, global_hotkeys));
-        let hotplug = Some(HotplugWatcher::start(wake_cb));
+        let hotplug = Some(HotplugWatcher::start(wake_cb.clone()));
+        let virtual_cables = EmbeddedController::start(wake_cb, main_hwnd);
 
         let mut core = Self {
             wake,
@@ -219,6 +224,9 @@ impl AppCore {
             isolation: IsolationManager::new(),
             hotplug,
             tray,
+            virtual_cables,
+            last_vc_gen: 0,
+            pending_isolate_cable: None,
             render: Vec::new(),
             capture: Vec::new(),
             devices_tx,
@@ -260,7 +268,9 @@ impl AppCore {
             let boot_t0 = Instant::now();
             let res = thread::spawn(|| enumerate_devices_fast(Flow::Render)).join();
             match res {
-                Ok(Ok(render)) if !render.is_empty() => {
+                Ok(Ok(mut render)) if !render.is_empty() => {
+                    let cable_names = core.managed_cable_names();
+                    mark_managed_virtual_devices(&mut render, &cable_names);
                     core.render = render;
                     core.devices_error = None;
                     core.restore_settings(true);
@@ -501,11 +511,38 @@ impl AppCore {
             return;
         }
         if let IsolationStatus::DoublePlaybackRisk {
-            suggested_sink: Some(sink),
-            ..
+            suggested_sink, ..
         } = self.isolation.status(&self.render, &self.order)
         {
-            self.activate_isolation_with(&sink, headless);
+            if let Some(sink) = suggested_sink {
+                if sink.is_virtual {
+                    self.activate_isolation_with(&sink, headless);
+                    return;
+                }
+                let vc = self.virtual_cables.snapshot();
+                if vc.driver_installed && vc.run_mode == dfw_virtual_cables::embedded::CableRunMode::Service {
+                    let has_dfw = vc
+                        .cables
+                        .iter()
+                        .any(|c| c.name.eq_ignore_ascii_case("DFW Audio"));
+                    if !has_dfw {
+                        self.create_virtual_cable("DFW Audio".to_string(), true);
+                        return;
+                    }
+                }
+                self.activate_isolation_with(&sink, headless);
+            } else {
+                let vc = self.virtual_cables.snapshot();
+                if vc.driver_installed && vc.run_mode == dfw_virtual_cables::embedded::CableRunMode::Service {
+                    let has_dfw = vc
+                        .cables
+                        .iter()
+                        .any(|c| c.name.eq_ignore_ascii_case("DFW Audio"));
+                    if !has_dfw {
+                        self.create_virtual_cable("DFW Audio".to_string(), true);
+                    }
+                }
+            }
         }
     }
 
@@ -522,12 +559,33 @@ impl AppCore {
             IsolationStatus::DoublePlaybackRisk {
                 suggested_sink: Some(sink),
                 ..
-            } => self.activate_isolation_with(&sink, headless),
-            IsolationStatus::DoublePlaybackRisk {
-                suggested_sink: None, ..
-            } => self.set_error(
-                "Aucune sortie disponible pour isoler : laissez au moins une sortie secondaire ou virtuelle (ex. VB-Cable) hors de « Sorties actives ».",
-            ),
+            } if sink.is_virtual => self.activate_isolation_with(&sink, headless),
+            IsolationStatus::DoublePlaybackRisk { suggested_sink, .. } => {
+                let vc = self.virtual_cables.snapshot();
+                if vc.driver_installed {
+                    let has_dfw = vc
+                        .cables
+                        .iter()
+                        .any(|c| c.name.eq_ignore_ascii_case("DFW Audio"));
+                    if !has_dfw {
+                        self.create_virtual_cable("DFW Audio".to_string(), true);
+                    } else {
+                        self.pending_isolate_cable = Some("DFW Audio".to_string());
+                        self.virtual_cables.resync();
+                        self.set_info(
+                            "Synchronisation du câble virtuel « DFW Audio » pour l'isolation…",
+                        );
+                    }
+                    return;
+                }
+                if let Some(phys) = suggested_sink {
+                    self.activate_isolation_with(&phys, headless);
+                } else {
+                    self.set_error(
+                        "Aucune sortie disponible pour isoler : installez usbip-win2 dans « Sources & Applis → Câbles virtuels intégrés » ou laissez une sortie secondaire libre.",
+                    );
+                }
+            }
             IsolationStatus::AlreadyIsolated { sink_name, .. } => {
                 self.set_info(format!("Déjà isolé via « {sink_name} »."));
             }
@@ -537,9 +595,143 @@ impl AppCore {
         }
     }
 
+    // ------------------------------------------------------------ câbles virtuels intégrés
+
+    pub(super) fn managed_cable_names(&self) -> Vec<String> {
+        self.virtual_cables
+            .snapshot()
+            .cables
+            .into_iter()
+            .map(|c| c.name)
+            .collect()
+    }
+
+    pub(super) fn create_virtual_cable(&mut self, name: String, auto_isolate_on_ready: bool) {
+        let normalized = match dfw_virtual_cables::embedded::normalize_cable_name(&name) {
+            Ok(n) => n,
+            Err(e) => {
+                self.set_error(format!("Câble virtuel : {e}"));
+                return;
+            }
+        };
+        if auto_isolate_on_ready {
+            self.pending_isolate_cable = Some(normalized.clone());
+        }
+        self.virtual_cables.add_cable(normalized.clone());
+        self.set_info(format!("Création du câble virtuel « {normalized} » demandée…"));
+    }
+
+    pub(super) fn delete_virtual_cable(&mut self, serial: &str, cable_name: &str) {
+        let matches_active_sink = self
+            .isolation
+            .active_sink()
+            .and_then(|s| self.device_info(&s.device_id))
+            .map(|d| device_matches_cable_name(d, cable_name))
+            .unwrap_or(false);
+        if matches_active_sink {
+            let flag = self.master.sink_force_muted_flag();
+            self.isolation.restore(&flag);
+            self.master.refresh();
+        }
+        if self
+            .pending_isolate_cable
+            .as_deref()
+            .map(|p| p.eq_ignore_ascii_case(cable_name))
+            .unwrap_or(false)
+        {
+            self.pending_isolate_cable = None;
+        }
+        self.virtual_cables.remove_cable(serial.to_string());
+        self.set_info(format!("Suppression du câble virtuel « {cable_name} » demandée…"));
+    }
+
+    pub(super) fn isolate_on_device_id(&mut self, device_id: &str, headless: bool) {
+        let Some(dev) = self.render.iter().find(|d| d.id == device_id).cloned() else {
+            self.set_error("Sortie Windows du câble virtuel introuvable pour l'instant.");
+            return;
+        };
+        if self.order.contains(&dev.id) {
+            self.set_error(format!(
+                "« {} » est déjà une sortie active DFW ; retirez-la d'abord pour l'utiliser comme puits d'isolation.",
+                dev.short_name()
+            ));
+            return;
+        }
+        let flag = self.master.sink_force_muted_flag();
+        if self.isolation.is_managed() {
+            self.isolation.restore(&flag);
+        }
+        let sink = SinkCandidate {
+            device_id: dev.id.clone(),
+            name: dev.short_name(),
+            is_virtual: dev.is_virtual,
+        };
+        self.activate_isolation_with(&sink, headless);
+    }
+
+    fn check_virtual_cable_isolation(&mut self, headless: bool) {
+        if let Some(target_name) = self.pending_isolate_cable.clone() {
+            if let Some(dev) = self
+                .render
+                .iter()
+                .find(|d| device_matches_cable_name(d, &target_name) && !self.order.contains(&d.id))
+                .cloned()
+            {
+                self.pending_isolate_cable = None;
+                let flag = self.master.sink_force_muted_flag();
+                if self.isolation.is_managed() {
+                    self.isolation.restore(&flag);
+                }
+                let sink = SinkCandidate {
+                    device_id: dev.id.clone(),
+                    name: dev.short_name(),
+                    is_virtual: true,
+                };
+                self.activate_isolation_with(&sink, headless);
+                return;
+            }
+        }
+
+        // Auto-upgrade silencieux : si une sortie physique muette isole actuellement
+        // alors qu'un câble virtuel DFW vient d'apparaître, bascule proprement dessus.
+        if self.auto_isolate {
+            let currently_physical = self
+                .isolation
+                .active_sink()
+                .map(|s| !s.is_virtual)
+                .unwrap_or(false);
+            if currently_physical {
+                if let Some(dev) = self
+                    .render
+                    .iter()
+                    .find(|d| {
+                        d.is_virtual
+                            && !self.order.contains(&d.id)
+                            && d.name.to_lowercase().contains("dfw")
+                    })
+                    .cloned()
+                {
+                    let flag = self.master.sink_force_muted_flag();
+                    self.isolation.restore(&flag);
+                    let sink = SinkCandidate {
+                        device_id: dev.id.clone(),
+                        name: dev.short_name(),
+                        is_virtual: true,
+                    };
+                    self.activate_isolation_with(&sink, headless);
+                }
+            }
+        }
+    }
+
     // ------------------------------------------------------------ événements arrière-plan
 
     pub(super) fn poll_background_events(&mut self, headless: bool, notify_hidden: bool) {
+        let vc_gen = self.virtual_cables.snapshot().device_change_gen;
+        if vc_gen != self.last_vc_gen {
+            self.last_vc_gen = vc_gen;
+            self.request_devices(true, headless);
+        }
         // Hotplug Win32 (IMMNotificationClient)
         let mut hotplug_events = Vec::new();
         if let Some(hp) = &self.hotplug {
@@ -576,7 +768,10 @@ impl AppCore {
         for r in dev_results {
             self.devices_refreshing = false;
             match (r.render, r.capture) {
-                (Ok(mut render), Ok(capture)) => {
+                (Ok(mut render), Ok(mut capture)) => {
+                    let cable_names = self.managed_cable_names();
+                    mark_managed_virtual_devices(&mut render, &cable_names);
+                    mark_managed_virtual_devices(&mut capture, &cable_names);
                     let cached_caps: HashMap<String, DeviceCapabilities> = render
                         .iter()
                         .filter_map(|d| {
@@ -608,6 +803,7 @@ impl AppCore {
             if self.pending_restore.is_some() && !self.render.is_empty() {
                 self.restore_settings(headless);
             }
+            self.check_virtual_cable_isolation(headless);
             let now = Instant::now();
             for f in &mut self.failed {
                 if self.render.iter().any(|d| d.id == f.id)
@@ -1115,6 +1311,7 @@ impl AppCore {
         }
         let flag = self.master.sink_force_muted_flag();
         self.isolation.restore(&flag);
+        self.virtual_cables.shutdown();
         self.hotplug = None;
         self.engine.shutdown();
         self.tray = None;

@@ -2,6 +2,9 @@
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if let Some(code) = dfw_virtual_cables::embedded::try_handle_cli_helper(&args) {
+        std::process::exit(code);
+    }
 
     if args.iter().any(|a| a == "--self-test") {
         std::process::exit(dfw_audio::selftest::run_selftest());

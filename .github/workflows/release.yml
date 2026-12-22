@@ -33,7 +33,7 @@ jobs:
           key: windows-release
 
       - name: Tests unitaires
-        run: cargo test --lib --locked
+        run: cargo test --workspace --lib --locked
 
       - name: Build release
         run: cargo build --release --locked
@@ -106,7 +106,7 @@ jobs:
             Téléchargez simplement `dfw-audio.exe`.
 
             - Routage live multi-sorties et **par application individuelle** (Discord, Spotify, navigateur, jeux…)
-            - **Isolation anti-écho** intégrée pour éviter toute double lecture
+            - **Isolation anti-écho** intégrée avec **câbles virtuels USB Audio 2.0 intégrés** (via `usbip-win2`, sans pilote audio custom, service Windows optionnel)
             - Volume master sur **courbe perceptive** (`x^2,4`) suivi par les touches du clavier
             - **EQ 5 bandes** paramétriques, **passe-bas & passe-haut 20 Hz – 20 kHz** (12 / 24 dB/oct LR4), balance, mono, limiteur doux, générateur de test
             - **Profils** (sauvegarde, chargement, import/export JSON), reconnexion automatique hotplug et raccourci global `Ctrl+Alt+M`
