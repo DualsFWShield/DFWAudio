@@ -1,6 +1,6 @@
-//! Interface graphique native (egui / eframe) — routage live multi-sorties
-//! et par application individuelle, isolation anti-écho, profils, EQ 5 bandes,
-//! crossover 20 Hz–20 kHz (12/24 dB/oct), courbe de volume perceptive.
+﻿//! Interface graphique native (peak-rust + hôte winit/softbuffer) — routage live
+//! multi-sorties et par application individuelle, isolation anti-écho, profils,
+//! EQ 5 bandes, crossover 20 Hz–20 kHz (12/24 dB/oct), courbe de volume perceptive.
 
 mod runtime;
 mod theme;
@@ -21,18 +21,38 @@ use crate::settings::{Profile, Settings};
 use crate::tray::TrayAction;
 use crate::updater::{self, UpdateStatus};
 use crossbeam_channel::{unbounded, Receiver};
-use eframe::egui::{
-    self, pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Label,
-    Layout, Margin, RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui,
+use dfw_virtual_cables::embedded::{CableRunMode, ServiceState, StatusTone};
+use peak_rust::prelude::*;
+use peak_rust::render::{ellipsize, line_height, measure, wrap, Weight};
+use runtime::{
+    run_headless, ActiveView, AppCore, HeadlessExit, ToastKind, WakeSignal, APPS_POLL_INTERVAL,
 };
-use runtime::{run_headless, ActiveView, AppCore, HeadlessExit, ToastKind, WakeSignal, APPS_POLL_INTERVAL};
 use std::collections::HashMap;
+use std::error::Error;
+use std::num::NonZeroU32;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use theme::*;
-use dfw_virtual_cables::embedded::{CableRunMode, ServiceState, StatusTone};
 use widgets::*;
+use winit::application::ApplicationHandler;
+use winit::dpi::{LogicalPosition, LogicalSize};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::keyboard::{Key as WinitKey, ModifiersState, NamedKey};
+use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use winit::window::{CursorIcon as WinitCursor, Icon as WinitWindowIcon, Window, WindowId};
+
+const FRAME: Duration = Duration::from_micros(16_600);
+const MIN_W: f32 = 860.0;
+const MIN_H: f32 = 560.0;
+
+type Surface = softbuffer::Surface<Rc<Window>, Rc<Window>>;
+
+enum UserEvent {
+    Wake,
+}
 
 enum UpdateCheckState {
     Idle,
@@ -40,58 +60,170 @@ enum UpdateCheckState {
     Done(Result<UpdateStatus, String>),
 }
 
-pub struct App {
-    #[allow(dead_code)]
-    ctx: egui::Context,
+// ---------------------------------------------------------------- petits utilitaires de mise en page
+
+/// Texte cliquable sur une ligne (tronqué), renvoie la réponse d'interaction.
+fn link_text(
+    ui: &mut Ui,
+    width: f32,
+    s: &str,
+    size: f32,
+    weight: Weight,
+    color: Color,
+) -> Response {
+    let id = ui.id();
+    let width = width.max(0.0);
+    let rect = ui.allocate(vec2(width, line_height(size).max(20.0)));
+    let mut resp = ui.interact(id, rect);
+    let shown = ellipsize(s, size, weight, width);
+    let ink = if resp.hovered {
+        color.mix(TEXT, 0.5)
+    } else {
+        color
+    };
+    ui.text_in(rect, &shown, size, weight, ink, Align::Left);
+    if resp.hovered {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    resp.changed = resp.clicked;
+    resp
+}
+
+/// Bloc compact : réserve la hauteur, dessine le fond puis le contenu dans une
+/// colonne intérieure (padding horizontal `pad_x`, vertical `pad_y`).
+fn panel_block<R>(
+    ui: &mut Ui,
+    height: f32,
+    fill: Color,
+    border: Color,
+    radius: f32,
+    pad: f32,
+    f: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let outer = ui.allocate(vec2(ui.available_width(), height));
+    ui.fill(outer, radius, fill);
+    ui.stroke(outer, radius, 1.0, border);
+    let inner = Rect::new(
+        outer.x + pad,
+        outer.y + pad,
+        (outer.w - pad * 2.0).max(0.0),
+        (outer.h - pad * 2.0).max(0.0),
+    );
+    ui.at(inner, f)
+}
+
+/// Ligne compacte : fond arrondi et contenu dans une `row` centrée verticalement.
+fn panel_row<R>(
+    ui: &mut Ui,
+    height: f32,
+    fill: Color,
+    border: Color,
+    radius: f32,
+    pad_x: f32,
+    f: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let outer = ui.allocate(vec2(ui.available_width(), height));
+    ui.fill(outer, radius, fill);
+    ui.stroke(outer, radius, 1.0, border);
+    let inner = Rect::new(
+        outer.x + pad_x,
+        outer.y,
+        (outer.w - pad_x * 2.0).max(0.0),
+        outer.h,
+    );
+    ui.row_at(inner, f)
+}
+
+/// Titre de vue (22 px) suivi d'un sous-titre replié.
+fn view_header(ui: &mut Ui, title: &str, subtitle: &str) {
+    ui.paragraph(title, 22.0, Weight::Semibold, TEXT, Align::Left);
+    ui.paragraph(subtitle, 12.0, Weight::Regular, MUTED, Align::Left);
+}
+
+/// Dimensions logiques de la fenêtre (pour mémoriser la géométrie).
+fn window_logical_geometry(window: &Window) -> (Option<[f32; 2]>, Option<[f32; 2]>) {
+    let scale = window.scale_factor() as f32;
+    let size = window.inner_size();
+    let size_l = if size.width >= 1 && size.height >= 1 {
+        let w = (size.width as f32 / scale).round();
+        let h = (size.height as f32 / scale).round();
+        (w >= 640.0 && h >= 420.0).then_some([w, h])
+    } else {
+        None
+    };
+    let pos_l = window.outer_position().ok().and_then(|p| {
+        let x = (p.x as f32 / scale).round();
+        let y = (p.y as f32 / scale).round();
+        (x > -3000.0 && y > -3000.0).then_some([x, y])
+    });
+    (size_l, pos_l)
+}
+
+/// Ligne « libellé + interrupteur » ; renvoie la nouvelle valeur si basculé.
+fn toggle_row(ui: &mut Ui, label: &str, value: bool, tip: Option<&str>) -> Option<bool> {
+    let w = ui.available_width();
+    let label_w = (w - 46.0 - 8.0).max(40.0);
+    ui.row(|ui| {
+        let rect = text_fixed(ui, label_w, label, 11.5, Weight::Regular, TEXT);
+        if let Some(t) = tip {
+            let id = ui.id();
+            let resp = ui.sense(id, rect);
+            ui.tooltip(&resp, t);
+        }
+        push_right(ui, 46.0);
+        compact_toggle(ui, value)
+    })
+}
+
+// ---------------------------------------------------------------- hôte winit
+
+struct Host {
+    runtime: Option<Runtime>,
     core: AppCore,
+    window: Option<(Rc<Window>, Surface)>,
+    modifiers: ModifiersState,
+    clipboard: Option<arboard::Clipboard>,
+    last_frame: Instant,
+    last_tick: Instant,
+    animating: bool,
+    /// Le contenu de la fenêtre a été perdu et doit être représenté.
+    exposed: bool,
+    error: Option<Box<dyn Error>>,
+
     smooth_peaks: HashMap<String, f32>,
     manual_exe_input: String,
     new_cable_name: String,
     alias_edits: HashMap<String, String>,
     new_profile_name: String,
-
+    profile_menu_open: bool,
+    escape_pressed: bool,
     show_diagnostics: bool,
     update_state: UpdateCheckState,
     update_rx: Option<Receiver<Result<UpdateStatus, String>>>,
-
     hidden: bool,
     quit_requested: bool,
     main_hwnd: isize,
 }
 
-impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, saved: Option<Settings>) -> Self {
-        theme::apply(&cc.egui_ctx);
-        let wake = WakeSignal::new();
-        let wake_ctx = cc.egui_ctx.clone();
-        wake.set(Arc::new(move || {
-            wake_ctx.request_repaint();
-        }));
+fn make_wake(proxy: EventLoopProxy<UserEvent>) -> WakeSignal {
+    let wake = WakeSignal::new();
+    let proxy = Arc::new(parking_lot::Mutex::new(proxy));
+    wake.set(Arc::new(move || {
+        let _ = proxy.lock().send_event(UserEvent::Wake);
+    }));
+    wake
+}
+
+impl Host {
+    fn new(saved: Option<Settings>, proxy: EventLoopProxy<UserEvent>) -> Self {
+        let wake = make_wake(proxy);
         let main_hwnd = crate::tray::find_main_window();
         let core = AppCore::new(saved, wake, main_hwnd, false);
-        Self {
-            ctx: cc.egui_ctx.clone(),
-            core,
-            smooth_peaks: HashMap::new(),
-            manual_exe_input: String::new(),
-            new_cable_name: String::new(),
-            alias_edits: HashMap::new(),
-            new_profile_name: String::new(),
-            show_diagnostics: false,
-            update_state: UpdateCheckState::Idle,
-            update_rx: None,
-            hidden: false,
-            quit_requested: false,
-            main_hwnd,
-        }
+        Self::assemble(core, main_hwnd)
     }
 
-    fn from_core(cc: &eframe::CreationContext<'_>, mut core: AppCore) -> Self {
-        theme::apply(&cc.egui_ctx);
-        let wake_ctx = cc.egui_ctx.clone();
-        core.wake.set(Arc::new(move || {
-            wake_ctx.request_repaint();
-        }));
+    fn from_core(mut core: AppCore, proxy: EventLoopProxy<UserEvent>) -> Self {
+        core.wake = make_wake(proxy);
         let main_hwnd = crate::tray::find_main_window();
         if main_hwnd != 0 {
             crate::tray::set_main_window(main_hwnd);
@@ -101,14 +233,29 @@ impl App {
         // sans interrompre les sorties audio déjà actives.
         core.request_devices(true, false);
         core.request_apps();
+        Self::assemble(core, main_hwnd)
+    }
+
+    fn assemble(core: AppCore, main_hwnd: isize) -> Self {
+        let now = Instant::now();
         Self {
-            ctx: cc.egui_ctx.clone(),
+            runtime: Some(Runtime::new(theme())),
             core,
+            window: None,
+            modifiers: ModifiersState::empty(),
+            clipboard: arboard::Clipboard::new().ok(),
+            last_frame: now,
+            last_tick: now - Duration::from_secs(1),
+            animating: false,
+            exposed: true,
+            error: None,
             smooth_peaks: HashMap::new(),
             manual_exe_input: String::new(),
             new_cable_name: String::new(),
             alias_edits: HashMap::new(),
             new_profile_name: String::new(),
+            profile_menu_open: false,
+            escape_pressed: false,
             show_diagnostics: false,
             update_state: UpdateCheckState::Idle,
             update_rx: None,
@@ -118,152 +265,943 @@ impl App {
         }
     }
 
-    // ------------------------------------------------------------ fenêtre & arrière-plan
+    fn shutdown_core(&mut self) {
+        if !self.core.shutdown_done {
+            self.core.shutdown();
+        }
+    }
 
-    fn handle_window_state(&mut self, ctx: &egui::Context) {
-        if self.main_hwnd == 0 {
-            let found = crate::tray::find_main_window();
-            if found != 0 {
-                self.main_hwnd = found;
-                crate::tray::set_main_window(found);
-                self.core.virtual_cables.set_main_window(found);
+    fn open(&mut self, events: &ActiveEventLoop) -> Result<(), Box<dyn Error>> {
+        let (size, pos) = (
+            self.core.window_size.unwrap_or([1200.0, 720.0]),
+            self.core.window_pos,
+        );
+        let icon = WinitWindowIcon::from_rgba(
+            crate::icon::rgba(),
+            crate::icon::SIZE,
+            crate::icon::SIZE,
+        )
+        .ok();
+        let mut attributes = Window::default_attributes()
+            .with_title("DFW Audio Router")
+            .with_inner_size(LogicalSize::new(size[0], size[1]))
+            .with_min_inner_size(LogicalSize::new(MIN_W, MIN_H))
+            .with_resizable(true)
+            .with_window_icon(icon);
+        if let Some(mon) = events.primary_monitor() {
+            let scale = mon.scale_factor() as f32;
+            let mpos = mon.position();
+            let msize = mon.size();
+            let (mx, my) = (mpos.x as f32 / scale, mpos.y as f32 / scale);
+            let (mw, mh) = (msize.width as f32 / scale, msize.height as f32 / scale);
+            // Position enregistrée ramenée dans l'écran principal si la configuration a changé.
+            let (x, y) = match pos {
+                Some(p) => (
+                    p[0].clamp(mx, (mx + mw - 160.0).max(mx)),
+                    p[1].clamp(my, (my + mh - 120.0).max(my)),
+                ),
+                None => (
+                    mx + (mw - size[0]) * 0.5,
+                    my + (mh - size[1]) * 0.5,
+                ),
+            };
+            attributes = attributes.with_position(LogicalPosition::new(x, y));
+        } else if let Some(p) = pos {
+            attributes = attributes.with_position(LogicalPosition::new(p[0], p[1]));
+        }
+        let window = Rc::new(events.create_window(attributes)?);
+        let context = softbuffer::Context::new(window.clone())?;
+        let surface = softbuffer::Surface::new(&context, window.clone())?;
+
+        if let Ok(handle) = window.window_handle() {
+            if let RawWindowHandle::Win32(h) = handle.as_raw() {
+                let hwnd = h.hwnd.get() as isize;
+                self.main_hwnd = hwnd;
+                crate::tray::set_main_window(hwnd);
+                self.core.virtual_cables.set_main_window(hwnd);
             }
         }
 
-        // Sauvegarde en mémoire de la géométrie (arrondie au pixel) quand visible.
-        if !self.hidden {
-            ctx.input(|i| {
-                if let Some(r) = i.viewport().inner_rect {
-                    if r.width() >= 640.0 && r.height() >= 420.0 {
-                        self.core.window_size = Some([r.width().round(), r.height().round()]);
+        window.request_redraw();
+        self.window = Some((window, surface));
+        self.exposed = true;
+        Ok(())
+    }
+
+    fn redraw(&mut self) -> Result<(), Box<dyn Error>> {
+        let Some(mut runtime) = self.runtime.take() else {
+            return Ok(());
+        };
+        let Some((window, _)) = self.window.as_ref() else {
+            self.runtime = Some(runtime);
+            return Ok(());
+        };
+        let size = window.inner_size();
+        let (Some(width), Some(height)) =
+            (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
+        else {
+            // Réduite dans la barre des tâches : rien à dessiner.
+            self.runtime = Some(runtime);
+            self.animating = false;
+            return Ok(());
+        };
+        let scale = window.scale_factor() as f32;
+        let now = Instant::now();
+        let dt = if self.animating {
+            (now - self.last_frame).as_secs_f32().min(0.1)
+        } else {
+            // Réveil depuis l'inactivité : avancer d'une seule image nominale.
+            FRAME.as_secs_f32()
+        };
+        self.last_frame = now;
+
+        let output = runtime.frame(
+            size.width as f32 / scale,
+            size.height as f32 / scale,
+            scale,
+            dt,
+            |ui| self.build_ui(ui),
+        );
+        self.runtime = Some(runtime);
+        self.animating = output.animating;
+        if let (Some(text), Some(clipboard)) = (output.copied, self.clipboard.as_mut()) {
+            // Un presse-papiers occupé ne doit pas arrêter l'application.
+            let _ = clipboard.set_text(text);
+        }
+
+        let cursor = match output.cursor {
+            CursorIcon::Default => WinitCursor::Default,
+            CursorIcon::Pointer => WinitCursor::Pointer,
+            CursorIcon::Text => WinitCursor::Text,
+        };
+        if let Some((window, surface)) = self.window.as_mut() {
+            window.set_cursor(cursor);
+            if output.redrawn || self.exposed {
+                surface.resize(width, height)?;
+                let mut buffer = surface.buffer_mut()?;
+                let Some(runtime) = self.runtime.as_ref() else {
+                    return Ok(());
+                };
+                let canvas = runtime.canvas();
+                let (cw, ch) = (canvas.width(), canvas.height());
+                if cw > 0 && ch > 0 {
+                    for y in 0..size.height as usize {
+                        let row = &mut buffer[y * size.width as usize..][..size.width as usize];
+                        let source = y.min(ch - 1) * cw;
+                        for (x, out) in row.iter_mut().enumerate() {
+                            let i = (source + x.min(cw - 1)) * 4;
+                            let p = &canvas.pixels()[i..i + 3];
+                            *out = u32::from(p[0]) << 16
+                                | u32::from(p[1]) << 8
+                                | u32::from(p[2]);
+                        }
                     }
                 }
-                if let Some(r) = i.viewport().outer_rect {
-                    if r.min.x > -3000.0 && r.min.y > -3000.0 {
-                        self.core.window_pos = Some([r.min.x.round(), r.min.y.round()]);
+                window.pre_present_notify();
+                buffer.present()?;
+                self.exposed = false;
+            }
+        }
+        Ok(())
+    }
+
+    fn send(&mut self, event: Event) {
+        if let Some(runtime) = self.runtime.as_mut() {
+            runtime.event(event);
+        }
+        if let Some((window, _)) = &self.window {
+            window.request_redraw();
+        }
+    }
+
+    fn keyboard(&mut self, key: &WinitKey, text: Option<&str>) {
+        if matches!(key, WinitKey::Named(NamedKey::Escape)) {
+            self.escape_pressed = true;
+        }
+        let shift = self.modifiers.shift_key();
+        let command = self.modifiers.control_key() || self.modifiers.super_key();
+        if command && !self.modifiers.alt_key() {
+            if let WinitKey::Character(c) = key {
+                match c.to_lowercase().as_str() {
+                    "a" => self.send(Event::Key(Key::SelectAll)),
+                    "c" => self.send(Event::Key(Key::Copy)),
+                    "x" => self.send(Event::Key(Key::Cut)),
+                    "v" => {
+                        if let Some(t) = self.clipboard.as_mut().and_then(|c| c.get_text().ok()) {
+                            self.send(Event::Paste(t));
+                        }
                     }
+                    _ => {}
                 }
-            });
+                return;
+            }
         }
+        // Ctrl sous Windows/Linux, Option sur macOS.
+        let word = self.modifiers.control_key() || self.modifiers.alt_key();
+        let named = match key {
+            WinitKey::Named(NamedKey::ArrowLeft) if shift => Some(Key::SelectLeft),
+            WinitKey::Named(NamedKey::ArrowRight) if shift => Some(Key::SelectRight),
+            WinitKey::Named(NamedKey::Home) if shift => Some(Key::SelectHome),
+            WinitKey::Named(NamedKey::End) if shift => Some(Key::SelectEnd),
+            WinitKey::Named(NamedKey::ArrowLeft) if word => Some(Key::WordLeft),
+            WinitKey::Named(NamedKey::ArrowRight) if word => Some(Key::WordRight),
+            WinitKey::Named(NamedKey::Backspace) if word => Some(Key::DeleteWordBack),
+            WinitKey::Named(NamedKey::Delete) if word => Some(Key::DeleteWordForward),
+            WinitKey::Named(NamedKey::Enter) if shift => Some(Key::NewLine),
+            WinitKey::Named(NamedKey::Enter) => Some(Key::Enter),
+            WinitKey::Named(NamedKey::Backspace) => Some(Key::Backspace),
+            WinitKey::Named(NamedKey::Delete) => Some(Key::Delete),
+            WinitKey::Named(NamedKey::ArrowLeft) => Some(Key::Left),
+            WinitKey::Named(NamedKey::ArrowRight) => Some(Key::Right),
+            WinitKey::Named(NamedKey::ArrowUp) => Some(Key::Up),
+            WinitKey::Named(NamedKey::ArrowDown) => Some(Key::Down),
+            WinitKey::Named(NamedKey::Home) => Some(Key::Home),
+            WinitKey::Named(NamedKey::End) => Some(Key::End),
+            WinitKey::Named(NamedKey::Tab) if shift => Some(Key::BackTab),
+            WinitKey::Named(NamedKey::Tab) => Some(Key::Tab),
+            WinitKey::Named(NamedKey::Escape) => Some(Key::Escape),
+            WinitKey::Named(NamedKey::Space) => Some(Key::Space),
+            _ => None,
+        };
+        if let Some(k) = named {
+            self.send(Event::Key(k));
+        }
+        // Espace est à la fois touche d'activation et caractère.
+        if matches!(
+            key,
+            WinitKey::Character(_) | WinitKey::Named(NamedKey::Space)
+        ) {
+            if let Some(t) = text {
+                self.send(Event::Text(t.to_string()));
+            }
+        }
+    }
 
-        let mut actions = Vec::new();
-        if let Some(tray) = &self.core.tray {
-            while let Some(a) = tray.try_recv() {
-                actions.push(a);
-            }
-        }
-        for action in actions {
-            match action {
-                TrayAction::Show => {
-                    self.hidden = false;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                }
-                TrayAction::ToggleMasterMute => {
-                    self.core.master.toggle_mute();
-                }
-                TrayAction::ToggleIsolation => {
-                    self.core.toggle_isolation(false);
-                }
-                TrayAction::SelectProfile(name) => {
-                    self.core.apply_profile_by_name(&name, false);
-                    self.smooth_peaks.clear();
-                }
-                TrayAction::Quit => {
-                    self.quit_requested = true;
-                }
-            }
-        }
+    // ------------------------------------------------------------ racine
 
-        if self.quit_requested {
-            if !self.core.shutdown_done {
-                self.core.shutdown();
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
+    fn build_ui(&mut self, ui: &mut Ui) {
+        let screen = ui.screen();
+        let (w, h) = (screen.w, screen.h);
+        if self.profile_menu_open {
+            self.profiles_modal(ui);
+            return;
+        }
+        self.escape_pressed = false;
+        if w < 10.0 || h < 10.0 {
             return;
         }
 
-        let minimized = ctx.input(|i| i.viewport().minimized);
-        let close_requested = ctx.input(|i| i.viewport().close_requested());
-        if self.hidden && minimized == Some(false) {
-            self.hidden = false;
-        } else if !self.hidden && minimized == Some(true) && !close_requested {
-            self.hidden = true;
-            crate::tray::hide_from_taskbar(self.main_hwnd);
-            self.core.save_if_dirty();
-        }
-        if close_requested && !self.hidden {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.hidden = true;
-            crate::tray::minimize_window(self.main_hwnd);
-            self.core.save_if_dirty();
-        }
-    }
+        // Fonds : barre supérieure, colonne gauche, séparateurs.
+        ui.fill(Rect::new(0.0, 0.0, w, 56.0), 0.0, PANEL);
+        ui.fill(Rect::new(0.0, 55.5, w, 1.0), 0.0, BORDER);
+        let side_h = (h - 56.0).max(0.0);
+        ui.fill(Rect::new(0.0, 56.0, 308.0, side_h), 0.0, PANEL);
+        ui.fill(Rect::new(307.5, 56.0, 1.0, side_h), 0.0, BORDER);
 
-    fn poll_foreground_events(&mut self) {
-        self.core.drain_apps();
-        if !self.core.apps_refreshing && self.core.apps_last_poll.elapsed() >= APPS_POLL_INTERVAL {
-            self.core.request_apps();
-        }
+        self.top_bar(ui, Rect::new(14.0, 0.0, (w - 28.0).max(0.0), 56.0), w);
 
-        // Résultat vérification mise à jour
-        if let Some(rx) = &self.update_rx {
-            if let Ok(res) = rx.try_recv() {
-                self.update_state = UpdateCheckState::Done(res);
-                self.update_rx = None;
+        let sb_h = (h - 56.0 - 24.0).max(0.0);
+        ui.at(Rect::new(14.0, 68.0, 280.0, sb_h), |ui| {
+            ui.scroll(sb_h, false, |ui| self.sidebar_content(ui));
+        });
+
+        let main_area = Rect::new(326.0, 72.0, (w - 326.0 - 18.0).max(0.0), (h - 88.0).max(0.0));
+        // Un défilement propre à chaque vue : changer de page repart en haut.
+        let view_key = if self.show_diagnostics {
+            "diag".to_string()
+        } else {
+            match &self.core.view {
+                ActiveView::Sources => "sources".to_string(),
+                ActiveView::Output(id) => format!("out:{id}"),
+                ActiveView::Failed(id) => format!("failed:{id}"),
             }
-        }
+        };
+        ui.at(main_area, |ui| {
+            let scroll_h = main_area.h;
+            ui.keyed(("main_scroll", view_key.as_str()), |ui| {
+                ui.scroll(scroll_h, false, |ui| {
+                    if self.show_diagnostics {
+                        self.diagnostics_view(ui);
+                        return;
+                    }
+                    match self.core.view.clone() {
+                        ActiveView::Sources => self.sources_view(ui),
+                        ActiveView::Output(id) => {
+                            if self.core.engine.has_output(&id) {
+                                self.detail_view(ui, &id);
+                            } else {
+                                self.core.view = ActiveView::Sources;
+                                self.sources_view(ui);
+                            }
+                        }
+                        ActiveView::Failed(id) => self.failed_view(ui, &id),
+                    }
+                });
+            });
+        });
+
+        self.toast_ui(ui, w, h);
     }
 
-    // ------------------------------------------------------------ dialogues profils
+    // ------------------------------------------------------------ barre supérieure
 
-    fn export_profile_dialog(&mut self) {
-        let name = self
+    fn top_bar(&mut self, ui: &mut Ui, area: Rect, w: f32) {
+        let compact = w < 900.0;
+        let show_subtitle = w >= 1140.0;
+        let lat: [(LatencyMode, &str); 3] = if compact {
+            [
+                (LatencyMode::Safe, "Stable"),
+                (LatencyMode::Balanced, "Équil."),
+                (LatencyMode::Low, "Basse"),
+            ]
+        } else {
+            [
+                (LatencyMode::Safe, "Stable"),
+                (LatencyMode::Balanced, "Équilibré"),
+                (LatencyMode::Low, "Basse"),
+            ]
+        };
+        let streams: [(StreamMode, &str); 2] = [
+            (StreamMode::Exclusive, "Exclusif"),
+            (StreamMode::Shared, "Partagé"),
+        ];
+        let raw_profile = self
             .core
             .active_profile
             .clone()
-            .unwrap_or_else(|| "dfw-audio-profil".into());
-        let prof = self.core.snapshot_profile(name.clone());
-        let json = prof.to_json();
-        if let Some(path) = rfd::FileDialog::new()
-            .set_title("Exporter le profil audio")
-            .set_file_name(&format!("{name}.json"))
-            .add_filter("Profil JSON", &["json"])
-            .save_file()
-        {
-            match std::fs::write(&path, json.as_bytes()) {
-                Ok(()) => self
-                    .core
-                    .set_info(format!("Profil exporté vers {}", path.display())),
-                Err(e) => self.core.set_error(format!("Export impossible : {e}")),
+            .unwrap_or_else(|| "Profils".into());
+        let prof_label = ellipsize(&raw_profile, 11.5, Weight::Medium, 44.0).into_owned();
+        let small = ["Actualiser", "Infos", "Quitter"];
+        let mut right_w = 0.0;
+        for (_, l) in lat {
+            right_w += chip_w(l);
+        }
+        for (_, l) in streams {
+            right_w += chip_w(l);
+        }
+        right_w += small_chip_w(&prof_label);
+        for l in small {
+            right_w += small_chip_w(l);
+        }
+        right_w += 8.0 * 8.0; // 9 éléments → 8 gouttières
+
+        let block_w = if show_subtitle { 232.0 } else { 150.0 };
+        ui.row_at(area, |ui| {
+            logo(ui, 32.0);
+            let rect = ui.allocate(vec2(block_w, 36.0));
+            ui.text_in(
+                Rect::new(rect.x, rect.y, rect.w, 20.0),
+                "DFW Audio Router",
+                15.5,
+                Weight::Semibold,
+                TEXT,
+                Align::Left,
+            );
+            if show_subtitle {
+                let sub = format!(
+                    "v{} · Live multi-sorties & par application",
+                    env!("CARGO_PKG_VERSION")
+                );
+                ui.text_in(
+                    Rect::new(rect.x, rect.y + 20.0, rect.w, 14.0),
+                    &sub,
+                    10.0,
+                    Weight::Regular,
+                    DIM,
+                    Align::Left,
+                );
+            }
+            push_right(ui, right_w);
+
+            for (mode, label) in lat {
+                let active = self.core.engine.latency == mode;
+                let r = chip(ui, label, active, ACCENT);
+                ui.tooltip(&r, mode.description());
+                if r.clicked && !active {
+                    if let Err(e) = self.core.engine.set_latency_mode(mode) {
+                        self.core.set_error(format!("Latence : {e}"));
+                    }
+                }
+            }
+            for (mode, label) in streams {
+                let active = self.core.engine.stream_mode == mode;
+                let r = chip(ui, label, active, VIOLET);
+                ui.tooltip(&r, mode.description());
+                if r.clicked && !active {
+                    if let Err(e) = self.core.engine.set_stream_mode(mode) {
+                        self.core.set_error(format!("Mode de flux : {e}"));
+                    }
+                }
+            }
+            let r = small_chip(ui, &prof_label, self.profile_menu_open, ACCENT);
+            let tip = format!("Profils : {raw_profile} (charger, enregistrer, importer/exporter)");
+            ui.tooltip(&r, &tip);
+            if r.clicked {
+                self.profile_menu_open = true;
+            }
+            let r = small_chip(ui, "Actualiser", false, MUTED);
+            ui.tooltip(&r, "Actualiser les périphériques et les applications audio.");
+            if r.clicked {
+                self.core.request_devices(true, false);
+                self.core.request_apps();
+            }
+            let r = small_chip(ui, "Infos", self.show_diagnostics, MUTED);
+            ui.tooltip(&r, "Journal de diagnostic, à propos et vérification des mises à jour.");
+            if r.clicked {
+                self.show_diagnostics = !self.show_diagnostics;
+            }
+            let r = small_chip(ui, "Quitter", false, DANGER);
+            ui.tooltip(
+                &r,
+                "Arrête proprement le moteur et restaure la sortie par défaut Windows.",
+            );
+            if r.clicked {
+                self.quit_requested = true;
+            }
+        });
+    }
+
+    // ------------------------------------------------------------ colonne gauche
+
+    fn master_card(&mut self, ui: &mut Ui) {
+        let volume = self.core.master.volume();
+        let muted = self.core.master.is_muted();
+        let tracking = self.core.master.available();
+        ui.keyed("master_card", |ui| {
+            ui.card(|ui| {
+                section_label(ui, "Volume master · courbe douce");
+                let big = if muted {
+                    "Muet".to_string()
+                } else {
+                    format!("{:.0} %", (volume * 100.0).round())
+                };
+                let chip_lbl = if muted { "Réactiver" } else { "Muet" };
+                let cw = small_chip_w(chip_lbl);
+                ui.row(|ui| {
+                    let _ = text_fixed(
+                        ui,
+                        78.0,
+                        &big,
+                        22.0,
+                        Weight::Semibold,
+                        if muted { DIM } else { TEXT },
+                    );
+                    if !muted {
+                        let _ = text_fixed(ui, 62.0, &fmt_master_db(volume), 12.0, Weight::Regular, MUTED);
+                    }
+                    push_right(ui, cw);
+                    let r = small_chip(ui, chip_lbl, muted, WARN);
+                    ui.tooltip(&r, "Raccourci global : Ctrl+Alt+M");
+                    if r.clicked {
+                        self.core.master.toggle_mute();
+                    }
+                });
+                let w = ui.available_width();
+                let mut v = volume;
+                let _ = Slider::new(&mut v, 0.0..=1.0).width(w).show(ui);
+                if (v - volume).abs() > 1e-4 {
+                    self.core.master.set_volume(v);
+                }
+                let hint = if tracking {
+                    format!(
+                        "Courbe perceptive (x^2,4) · synchronisé clavier & curseur Windows ({}).",
+                        self.core.master.device_name()
+                    )
+                } else {
+                    "Courbe perceptive (x^2,4) · contrôle interne actif.".to_string()
+                };
+                text(ui, &hint, 10.0, Weight::Regular, DIM);
+            })
+        });
+    }
+
+    fn isolation_card(&mut self, ui: &mut Ui) {
+        let status = self.core.isolation.status(&self.core.render, &self.core.order);
+        let vc_driver_ready = self.core.virtual_cables.snapshot().driver_installed;
+        let show_cable_shortcut = matches!(
+            &status,
+            IsolationStatus::AlreadyIsolated {
+                is_virtual: false,
+                ..
+            } | IsolationStatus::DoublePlaybackRisk {
+                suggested_sink: None,
+                ..
+            }
+        );
+        let accent: Color;
+        let title: &str;
+        let body: String;
+        let action: Option<(&str, bool)>;
+        match &status {
+            IsolationStatus::AlreadyIsolated {
+                sink_name,
+                is_virtual,
+                managed,
+            } => {
+                accent = OK;
+                title = if *is_virtual {
+                    "Isolé (câble virtuel)"
+                } else {
+                    "Isolé (sortie muette)"
+                };
+                body = format!(
+                    "Sortie Windows par défaut : « {sink_name} » (hors sorties DFW, aucun écho)."
+                );
+                action = if *managed { Some(("Restaurer", false)) } else { None };
+            }
+            IsolationStatus::DoublePlaybackRisk {
+                default_name,
+                suggested_sink,
+                ..
+            } => {
+                let use_dfw_cable = vc_driver_ready
+                    && suggested_sink
+                        .as_ref()
+                        .map(|s| !s.is_virtual)
+                        .unwrap_or(true);
+                accent = WARN;
+                title = "Double lecture détectée";
+                if use_dfw_cable {
+                    body = format!(
+                        "« {default_name} » est la sortie par défaut Windows ET une sortie DFW → double lecture. Cliquez pour créer et isoler via le câble virtuel « DFW Audio »."
+                    );
+                    action = Some(("Isoler", true));
+                } else {
+                    body = match suggested_sink {
+                        Some(s) => format!(
+                            "« {default_name} » est la sortie par défaut Windows ET une sortie DFW → double lecture. Cliquez pour isoler via « {} »{}.",
+                            s.name,
+                            if s.is_virtual { "" } else { " (mis en muet)" }
+                        ),
+                        None => format!(
+                            "« {default_name} » reçoit le son brut ET traité. Installez le câble virtuel intégré dans « Sources & Applis »."
+                        ),
+                    };
+                    action = suggested_sink.as_ref().map(|_| ("Isoler", true));
+                }
+            }
+            IsolationStatus::NoDefaultDevice => {
+                accent = DIM;
+                title = "Isolation indisponible";
+                body = "Aucune sortie par défaut Windows détectée.".to_string();
+                action = None;
+            }
+        }
+
+        let mut clicked_action = false;
+        let mut open_cables = false;
+        ui.keyed("isolation_card", |ui| {
+            ui.card(|ui| {
+                let w = ui.available_width();
+                let action_w = action.map(|(l, _)| small_chip_w(l)).unwrap_or(0.0);
+                let title_w = (w - 10.0 - 8.0 - if action.is_some() { action_w + 8.0 } else { 0.0 })
+                    .max(60.0);
+                ui.row(|ui| {
+                    dot(ui, 10.0, accent);
+                    let _ = text_fixed(
+                        ui,
+                        title_w,
+                        title,
+                        11.5,
+                        Weight::Semibold,
+                        lighten(accent, 0.25),
+                    );
+                    if let Some((lbl, highlight)) = action {
+                        push_right(ui, action_w);
+                        if small_chip(ui, lbl, highlight, accent).clicked {
+                            clicked_action = true;
+                        }
+                    }
+                });
+                text(ui, &body, 10.5, Weight::Regular, MUTED);
+                if show_cable_shortcut && !matches!(self.core.view, ActiveView::Sources) {
+                    if small_chip(ui, "+ Câble virtuel DFW", false, VIOLET).clicked {
+                        open_cables = true;
+                    }
+                }
+            })
+        });
+        if clicked_action {
+            self.core.toggle_isolation(false);
+        }
+        if open_cables {
+            self.core.view = ActiveView::Sources;
+        }
+    }
+
+    fn sidebar_content(&mut self, ui: &mut Ui) {
+        self.master_card(ui);
+        self.isolation_card(ui);
+
+        // Navigation principale : Sources & Applis
+        let is_sources = matches!(self.core.view, ActiveView::Sources);
+        let src_routes = self.core.engine.routes().len();
+        let nav_label = format!("{src_routes} route{}", if src_routes > 1 { "s" } else { "" });
+        let nav_clicked = ui.keyed("nav_sources", |ui| {
+            ui.card(|ui| {
+                let bw = badge_w(&nav_label);
+                let w = ui.available_width();
+                let clicked = ui.row(|ui| {
+                    let r = link_text(
+                        ui,
+                        (w - bw - 8.0).max(60.0),
+                        "Sources & Applis",
+                        13.0,
+                        Weight::Semibold,
+                        if is_sources { ACCENT } else { TEXT },
+                    );
+                    push_right(ui, bw);
+                    let _ = badge(ui, &nav_label, ACCENT);
+                    r.clicked
+                });
+                text(
+                    ui,
+                    "Routage par application, Tout le PC et câbles virtuels",
+                    10.0,
+                    Weight::Regular,
+                    DIM,
+                );
+                clicked
+            })
+        });
+        if nav_clicked {
+            self.core.view = ActiveView::Sources;
+        }
+
+        section_label(ui, &format!("Sorties actives · {}", self.core.order.len()));
+
+        if self.core.order.is_empty() && self.core.failed.is_empty() {
+            panel_block(ui, 56.0, CARD, BORDER, 10.0, 12.0, |ui| {
+                text(
+                    ui,
+                    "Aucune sortie active. Ajoutez vos enceintes, casques ou caisson ci-dessous.",
+                    11.0,
+                    Weight::Regular,
+                    DIM,
+                );
+            });
+        }
+
+        let ids = self.core.order.clone();
+        let mut to_remove: Option<String> = None;
+        let mut to_select: Option<String> = None;
+        let mut to_move: Option<(String, isize)> = None;
+        let n_ids = ids.len();
+
+        for (idx, id) in ids.iter().enumerate() {
+            let Some(ctl) = self.core.engine.output_control(id) else {
+                continue;
+            };
+            let selected = matches!(&self.core.view, ActiveView::Output(cur) if cur == id);
+            let accent = accent_for(id);
+            let name = self.core.output_display_name(id);
+            let full = self.core.device_full_name(id);
+            let dev_info = self.core.device_info(id).cloned();
+            let live_info = ctl.info();
+            let quality_line = match (&dev_info, &live_info) {
+                (_, Some(info)) if info.mode_label.starts_with("Exclusif") => format!(
+                    "{} · {} · {}",
+                    info.compact_format_label,
+                    info.mode_label,
+                    fmt_ms(info.period_ms())
+                ),
+                (Some(dev), Some(info)) => format!(
+                    "{} · {} · {}",
+                    dev.compact_quality_summary(),
+                    info.mode_label,
+                    fmt_ms(info.period_ms())
+                ),
+                (Some(dev), None) => format!("{} · démarrage…", dev.compact_quality_summary()),
+                (None, Some(info)) => format!(
+                    "{} · {} · {}",
+                    info.compact_format_label,
+                    info.mode_label,
+                    fmt_ms(info.period_ms())
+                ),
+                (None, None) => "démarrage…".to_string(),
+            };
+            let mut hover_tip = full.clone();
+            if let Some(info) = &live_info {
+                hover_tip.push_str(&format!(
+                    "\nFlux actif : {} ({})",
+                    info.format_label, info.mode_label
+                ));
+                hover_tip.push_str(&format!(
+                    "\nDSP interne : {} kHz · 64 bits",
+                    crate::audio::format::format_khz(info.sample_rate)
+                ));
+            }
+            if let Some(dev) = &dev_info {
+                hover_tip.push_str(&format!("\nQualité Windows : {}", dev.quality_summary()));
+                if let Some(sup) = dev.supported_summary() {
+                    hover_tip.push_str(&format!("\nFormats supportés : {sup}"));
+                }
+            }
+
+            ui.keyed(("out_card", id.as_str()), |ui| {
+                ui.card(|ui| {
+                    let w = ui.available_width();
+                    let n_btns = 1 + usize::from(idx > 0) + usize::from(idx + 1 < n_ids);
+                    let right_w = n_btns as f32 * 26.0 + (n_btns - 1) as f32 * 8.0;
+                    let name_w = (w - 10.0 - 8.0 - right_w - 6.0).max(40.0);
+                    ui.row(|ui| {
+                        dot(ui, 10.0, accent);
+                        let r = link_text(
+                            ui,
+                            name_w,
+                            &name,
+                            12.5,
+                            Weight::Semibold,
+                            if selected { lighten(accent, 0.35) } else { TEXT },
+                        );
+                        ui.tooltip(&r, &hover_tip);
+                        if r.clicked {
+                            to_select = Some(id.clone());
+                        }
+                        push_right(ui, right_w);
+                        if idx > 0 {
+                            let r = icon_button(ui, "^", DIM);
+                            ui.tooltip(&r, "Monter");
+                            if r.clicked {
+                                to_move = Some((id.clone(), -1));
+                            }
+                        }
+                        if idx + 1 < n_ids {
+                            let r = icon_button(ui, "v", DIM);
+                            ui.tooltip(&r, "Descendre");
+                            if r.clicked {
+                                to_move = Some((id.clone(), 1));
+                            }
+                        }
+                        let r = icon_button(ui, "×", DIM);
+                        ui.tooltip(&r, "Retirer cette sortie");
+                        if r.clicked {
+                            to_remove = Some(id.clone());
+                        }
+                    });
+
+                    let _ = text_fixed(ui, w, &quality_line, 10.0, Weight::Regular, DIM);
+
+                    let gain = ctl.gain();
+                    let muted = ctl.mute();
+                    let val_txt = if muted {
+                        "muet".to_string()
+                    } else {
+                        fmt_gain(gain)
+                    };
+                    let slider_w = (w - 66.0).max(60.0);
+                    ui.row(|ui| {
+                        let mut g = gain;
+                        let _ = Slider::new(&mut g, 0.0..=MAX_GAIN)
+                            .width(slider_w)
+                            .show(ui);
+                        if (g - gain).abs() > 1e-6 {
+                            ctl.set_gain(g);
+                        }
+                        let _ = text_right(
+                            ui,
+                            58.0,
+                            &val_txt,
+                            10.5,
+                            Weight::Medium,
+                            if muted { WARN } else { MUTED },
+                        );
+                    });
+
+                    let peak = self.smooth_peaks.entry(id.clone()).or_insert(0.0);
+                    let live = ctl.peak();
+                    *peak = if live >= *peak { live } else { *peak * 0.86 };
+                    mini_meter(ui, *peak, accent, w, 3.0);
+                })
+            });
+        }
+        if let Some(id) = to_remove {
+            self.remove_output(&id);
+        } else if let Some((id, d)) = to_move {
+            self.move_output(&id, d);
+        } else if let Some(id) = to_select {
+            self.core.view = ActiveView::Output(id);
+            self.show_diagnostics = false;
+        }
+
+        // Sorties en échec (reconnexion automatique).
+        if !self.core.failed.is_empty() {
+            section_label(ui, "À réessayer · reconnexion auto");
+            let fids: Vec<String> = self.core.failed.iter().map(|f| f.id.clone()).collect();
+            for id in fids {
+                let name = self.core.output_display_name(&id);
+                let mut retry = false;
+                let mut drop_it = false;
+                let mut open = false;
+                ui.keyed(("failed_card", id.as_str()), |ui| {
+                    ui.card(|ui| {
+                        let w = ui.available_width();
+                        let r = link_text(ui, w, &name, 12.0, Weight::Semibold, TEXT);
+                        if r.clicked {
+                            open = true;
+                        }
+                        ui.row(|ui| {
+                            if small_chip(ui, "Réessayer", true, ACCENT).clicked {
+                                retry = true;
+                            }
+                            if small_chip(ui, "Retirer", false, DANGER).clicked {
+                                drop_it = true;
+                            }
+                        });
+                    })
+                });
+                if open {
+                    self.core.view = ActiveView::Failed(id.clone());
+                    self.show_diagnostics = false;
+                } else if retry {
+                    self.core.retry_failed(&id, false);
+                } else if drop_it {
+                    self.core.remove_failed(&id);
+                }
+            }
+        }
+
+        // Ajouter une sortie.
+        let available: Vec<DeviceInfo> = self
+            .core
+            .render
+            .iter()
+            .filter(|d| {
+                !self.core.order.contains(&d.id) && !self.core.failed.iter().any(|f| f.id == d.id)
+            })
+            .cloned()
+            .collect();
+        section_label(ui, &format!("Ajouter une sortie · {}", available.len()));
+        let mut to_add: Option<String> = None;
+        for dev in &available {
+            let clicked = ui.keyed(("avail_card", dev.id.as_str()), |ui| {
+                panel_row(ui, 46.0, CARD, BORDER, 10.0, 10.0, |ui| {
+                    let inner_w = ui.available_width();
+                    let text_w = (inner_w - 26.0 - 8.0).max(60.0);
+                    let block = ui.allocate(vec2(text_w, 40.0));
+                    let short = dev.short_name();
+                    let shown = ellipsize(&short, 12.0, Weight::Medium, text_w);
+                    ui.text_in(
+                        Rect::new(block.x, block.y + 2.0, text_w, 16.0),
+                        &shown,
+                        12.0,
+                        Weight::Medium,
+                        TEXT,
+                        Align::Left,
+                    );
+                    let q = dev.compact_quality_summary();
+                    let q_shown = ellipsize(&q, 10.0, Weight::Regular, (text_w - 4.0).max(20.0));
+                    let qw = measure(&q_shown, 10.0, Weight::Regular).ceil();
+                    ui.text_in(
+                        Rect::new(block.x, block.y + 21.0, (qw + 2.0).min(text_w), 14.0),
+                        &q_shown,
+                        10.0,
+                        Weight::Regular,
+                        DIM,
+                        Align::Left,
+                    );
+                    let mut bx = block.x + qw + 6.0;
+                    for (flag, lbl, col) in [
+                        (dev.is_virtual, "virtuel", VIOLET),
+                        (dev.is_default, "défaut", ACCENT),
+                    ] {
+                        if flag {
+                            let bw = badge_w(lbl);
+                            if bx + bw <= block.right() {
+                                draw_badge(ui, Rect::new(bx, block.y + 20.0, bw, 18.0), lbl, col);
+                                bx += bw + 4.0;
+                            }
+                        }
+                    }
+                    let r = icon_button(ui, "+", ACCENT);
+                    ui.tooltip(&r, "Ajouter cette sortie");
+                    r.clicked
+                })
+            });
+            if clicked {
+                to_add = Some(dev.id.clone());
+            }
+        }
+        if let Some(id) = to_add {
+            self.add_output(id);
+        }
+
+        // Système.
+        section_label(ui, "Système");
+        let start_tip = "Supprime le délai artificiel Windows Explorer (~10 s) au démarrage de session (HKCU\\...\\Explorer\\Serialize\\StartupDelayInMSec = 0 et WaitForIdleState = 0, sans droits admin). S'applique à toutes vos apps en démarrage HKCU\\Run.";
+        ui.keyed("system_card", |ui| {
+            ui.card(|ui| {
+                if toggle_row(ui, "Démarrer avec Windows", self.core.autostart, None).is_some() {
+                    self.toggle_autostart();
+                }
+                if toggle_row(ui, "Démarrer réduit en tray", self.core.start_minimized, None).is_some()
+                {
+                    self.core.start_minimized = !self.core.start_minimized;
+                    autostart::sync_if_enabled(self.core.start_minimized);
+                }
+                if toggle_row(
+                    ui,
+                    "Démarrage immédiat (sans délai)",
+                    self.core.fast_boot,
+                    Some(start_tip),
+                )
+                .is_some()
+                {
+                    self.toggle_fast_boot();
+                }
+                if toggle_row(ui, "Isoler automatiquement", self.core.auto_isolate, None).is_some()
+                {
+                    self.core.auto_isolate = !self.core.auto_isolate;
+                }
+                if toggle_row(
+                    ui,
+                    "Raccourci Ctrl+Alt+M (muet)",
+                    self.core.global_hotkeys,
+                    None,
+                )
+                .is_some()
+                {
+                    self.core.global_hotkeys = !self.core.global_hotkeys;
+                    if let Some(tray) = &self.core.tray {
+                        tray.set_hotkeys_enabled(self.core.global_hotkeys);
+                    }
+                }
+            })
+        });
+    }
+
+    fn toggle_autostart(&mut self) {
+        let want = !self.core.autostart;
+        match autostart::set(want, self.core.start_minimized) {
+            Ok(()) => {
+                self.core.autostart = autostart::is_enabled();
+                self.core.set_info(if self.core.autostart {
+                    "Démarrage avec Windows activé."
+                } else {
+                    "Démarrage avec Windows désactivé."
+                });
+            }
+            Err(e) => {
+                self.core.autostart = autostart::is_enabled();
+                self.core.set_error(format!("Démarrage avec Windows : {e}"));
             }
         }
     }
 
-    fn import_profile_dialog(&mut self) {
-        if let Some(path) = rfd::FileDialog::new()
-            .set_title("Importer un profil audio")
-            .add_filter("Profil JSON", &["json"])
-            .pick_file()
-        {
-            let text = match std::fs::read_to_string(&path) {
-                Ok(t) => t,
-                Err(e) => {
-                    self.core.set_error(format!("Lecture impossible : {e}"));
-                    return;
-                }
-            };
-            match Profile::from_json(&text) {
-                Ok(prof) => {
-                    let name = prof.name.clone();
-                    if let Some(existing) = self.core.profiles.iter_mut().find(|p| p.name == name) {
-                        *existing = prof;
-                    } else {
-                        self.core.profiles.push(prof);
-                    }
-                    self.core.apply_profile_by_name(&name, false);
-                    self.smooth_peaks.clear();
-                }
-                Err(e) => self.core.set_error(e),
+    fn toggle_fast_boot(&mut self) {
+        let want = !self.core.fast_boot;
+        match autostart::set_fast_boot(want) {
+            Ok(()) => {
+                self.core.fast_boot = autostart::is_fast_boot_enabled();
+                self.core.set_info(if self.core.fast_boot {
+                    "Délai Windows au démarrage supprimé (StartupDelayInMSec = 0)."
+                } else {
+                    "Délai Windows par défaut restauré."
+                });
+            }
+            Err(e) => {
+                self.core.fast_boot = autostart::is_fast_boot_enabled();
+                self.core.set_error(format!("Démarrage immédiat : {e}"));
             }
         }
     }
@@ -273,16 +1211,19 @@ impl App {
     fn add_output(&mut self, id: String) {
         if self.core.order.contains(&id) {
             self.core.view = ActiveView::Output(id);
+            self.show_diagnostics = false;
             return;
         }
         if self.core.failed.iter().any(|f| f.id == id) {
             self.core.view = ActiveView::Failed(id);
+            self.show_diagnostics = false;
             return;
         }
         match self.core.engine.start_output(id.clone()) {
             Ok(_) => {
                 self.core.order.push(id.clone());
                 self.core.view = ActiveView::Output(id.clone());
+                self.show_diagnostics = false;
                 self.smooth_peaks.remove(&id);
                 self.core.maybe_auto_isolate(false);
             }
@@ -292,7 +1233,7 @@ impl App {
                         id.clone(),
                         ctl,
                         e.clone(),
-                        std::time::Instant::now() + runtime::failed_retry_delay(0),
+                        Instant::now() + runtime::failed_retry_delay(0),
                     );
                     self.core.view = ActiveView::Failed(id.clone());
                 }
@@ -345,811 +1286,311 @@ impl App {
         });
     }
 
-    // ------------------------------------------------------------ barre supérieure
+    // ------------------------------------------------------------ dialogues profils
 
-    fn top_bar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("top_bar")
-            .frame(
-                Frame::new()
-                    .fill(PANEL)
-                    .inner_margin(Margin::symmetric(16, 10)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    let full_width = ui.available_width();
-                    let show_subtitle = full_width >= 1060.0;
-                    let compact = full_width < 880.0;
-                    if compact {
-                        ui.spacing_mut().item_spacing.x = 5.0;
-                    }
-                    logo(ui, 32.0);
-                    ui.add_space(2.0);
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.label(
-                            RichText::new("DFW Audio Router")
-                                .size(15.5)
-                                .color(TEXT)
-                                .strong(),
-                        );
-                        if show_subtitle {
-                            ui.label(
-                                RichText::new(format!("v{} · Live multi-sorties & par application", env!("CARGO_PKG_VERSION")))
-                                    .size(10.0)
-                                    .color(DIM),
-                            );
-                        }
-                    });
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if small_chip(ui, "Quitter", false, DANGER)
-                            .on_hover_text("Arrête proprement le moteur et restaure la sortie par défaut Windows.")
-                            .clicked()
-                        {
-                            self.quit_requested = true;
-                        }
-                        if small_chip(ui, "Infos", self.show_diagnostics, MUTED)
-                            .on_hover_text("Journal de diagnostic, à propos et vérification des mises à jour.")
-                            .clicked()
-                        {
-                            self.show_diagnostics = !self.show_diagnostics;
-                        }
-                        if small_chip(ui, "Actualiser", false, MUTED)
-                            .on_hover_text("Actualiser les périphériques et les applications audio.")
-                            .clicked()
-                        {
-                            self.core.request_devices(true, false);
-                            self.core.request_apps();
-                        }
-
-                        // Profils
-                        ui.add_space(4.0);
-                        let mut load_prof: Option<String> = None;
-                        let mut do_save = false;
-                        let mut do_update_active = false;
-                        let mut do_del: Option<String> = None;
-                        let mut do_export = false;
-                        let mut do_import = false;
-                        let prof_label = self
-                            .core
-                            .active_profile
-                            .clone()
-                            .unwrap_or_else(|| "Profils".into());
-                        let active_name_opt = self.core.active_profile.clone();
-                        egui::ComboBox::from_id_salt("profiles_menu")
-                            .width(126.0)
-                            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                            .selected_text(RichText::new(prof_label).size(12.0))
-                            .show_ui(ui, |ui| {
-                                ui.set_min_width(220.0);
-                                let mut close_popup = false;
-                                if self.core.profiles.is_empty() {
-                                    ui.label(RichText::new("Aucun profil").size(11.0).color(DIM));
-                                } else {
-                                    for p in &self.core.profiles {
-                                        let active = self.core.active_profile.as_deref() == Some(p.name.as_str());
-                                        ui.horizontal(|ui| {
-                                            if ui.selectable_label(active, &p.name).clicked() {
-                                                load_prof = Some(p.name.clone());
-                                                close_popup = true;
-                                            }
-                                            if ui.small_button("×").on_hover_text("Supprimer").clicked() {
-                                                do_del = Some(p.name.clone());
-                                            }
-                                        });
-                                    }
-                                }
-                                if let Some(active_name) = &active_name_opt {
-                                    ui.add_space(2.0);
-                                    if ui.button(format!("Mettre à jour « {active_name} »")).clicked() {
-                                        do_update_active = true;
-                                        close_popup = true;
-                                    }
-                                }
-                                ui.separator();
-                                ui.label(RichText::new("Enregistrer l'état actuel :").size(10.5).color(DIM));
-                                ui.horizontal(|ui| {
-                                    let edit = ui.add(
-                                        egui::TextEdit::singleline(&mut self.new_profile_name)
-                                            .desired_width(140.0)
-                                            .hint_text("Nom du profil"),
-                                    );
-                                    let pressed_enter =
-                                        edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                    if pressed_enter || ui.small_button("Sauver").clicked() {
-                                        if !self.new_profile_name.trim().is_empty() {
-                                            do_save = true;
-                                            close_popup = true;
-                                        }
-                                    }
-                                });
-                                ui.separator();
-                                ui.horizontal(|ui| {
-                                    if ui.small_button("Exporter…").clicked() {
-                                        do_export = true;
-                                        close_popup = true;
-                                    }
-                                    if ui.small_button("Importer…").clicked() {
-                                        do_import = true;
-                                        close_popup = true;
-                                    }
-                                });
-                                if close_popup {
-                                    ui.memory_mut(|m| m.close_popup());
-                                }
-                            });
-                        if let Some(n) = load_prof {
-                            self.core.apply_profile_by_name(&n, false);
-                            self.smooth_peaks.clear();
-                        }
-                        if do_update_active {
-                            if let Some(n) = active_name_opt {
-                                self.core.save_current_as_profile(n);
-                                self.new_profile_name.clear();
-                            }
-                        }
-                        if do_save {
-                            let n = self.new_profile_name.clone();
-                            self.core.save_current_as_profile(n);
-                            self.new_profile_name.clear();
-                        }
-                        if let Some(n) = do_del {
-                            self.core.delete_profile(&n);
-                        }
-                        if do_export {
-                            self.export_profile_dialog();
-                        }
-                        if do_import {
-                            self.import_profile_dialog();
-                        }
-
-                        // Latence
-                        ui.add_space(if compact { 2.0 } else { 8.0 });
-                        for (mode, label, short) in [
-                            (LatencyMode::Safe, "Stable", "Stable"),
-                            (LatencyMode::Balanced, "Équilibré", "Équil."),
-                            (LatencyMode::Low, "Basse", "Basse"),
-                        ] {
-                            let active = self.core.engine.latency == mode;
-                            let r = chip(ui, if compact { short } else { label }, active, ACCENT)
-                                .on_hover_text(mode.description());
-                            if r.clicked() && !active {
-                                if let Err(e) = self.core.engine.set_latency_mode(mode) {
-                                    self.core.set_error(format!("Latence : {e}"));
-                                }
-                            }
-                        }
-
-                        // Mode de flux
-                        ui.add_space(if compact { 2.0 } else { 6.0 });
-                        for (mode, label) in [
-                            (StreamMode::Exclusive, "Exclusif"),
-                            (StreamMode::Shared, "Partagé"),
-                        ] {
-                            let active = self.core.engine.stream_mode == mode;
-                            let r = chip(ui, label, active, VIOLET)
-                                .on_hover_text(mode.description());
-                            if r.clicked() && !active {
-                                if let Err(e) = self.core.engine.set_stream_mode(mode) {
-                                    self.core.set_error(format!("Mode de flux : {e}"));
-                                }
-                            }
-                        }
-                    });
-                });
-            });
-    }
-
-    // ------------------------------------------------------------ colonne gauche
-
-    fn sidebar(&mut self, ctx: &egui::Context) {
-        egui::SidePanel::left("sidebar")
-            .exact_width(308.0)
-            .resizable(false)
-            .frame(
-                Frame::new()
-                    .fill(PANEL)
-                    .inner_margin(Margin::symmetric(14, 12)),
-            )
-            .show(ctx, |ui| {
-                ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        self.sidebar_content(ui);
-                    });
-            });
-    }
-
-    fn master_card(&mut self, ui: &mut Ui) {
-        let volume = self.core.master.volume();
-        let muted = self.core.master.is_muted();
-        let tracking = self.core.master.available();
-        card(ACCENT, false).inner_margin(13).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            section_label(ui, "Volume master · courbe douce");
-            ui.add_space(1.0);
-            ui.horizontal(|ui| {
-                let big = if muted {
-                    "Muet".to_string()
-                } else {
-                    format!("{:.0} %", (volume * 100.0).round())
-                };
-                ui.label(
-                    RichText::new(big)
-                        .size(22.0)
-                        .color(if muted { DIM } else { TEXT })
-                        .strong(),
-                );
-                if !muted {
-                    ui.label(
-                        RichText::new(fmt_master_db(volume))
-                            .size(12.0)
-                            .color(MUTED)
-                            .monospace(),
-                    );
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if small_chip(ui, if muted { "Réactiver" } else { "Muet" }, muted, WARN)
-                        .on_hover_text("Raccourci global : Ctrl+Alt+M")
-                        .clicked()
-                    {
-                        self.core.master.toggle_mute();
-                    }
-                });
-            });
-            let w = ui.available_width();
-            let mut v = volume;
-            // Toujours actif même sans sortie par défaut Windows.
-            slider(ui, &mut v, SliderSpec::linear(0.0, 1.0, 1.0), ACCENT, w, 26.0);
-            if (v - volume).abs() > 1e-4 {
-                self.core.master.set_volume(v);
-            }
-            let hint = if tracking {
-                format!(
-                    "Courbe perceptive (x^2,4) · synchronisé clavier & curseur Windows ({}).",
-                    self.core.master.device_name()
-                )
-            } else {
-                "Courbe perceptive (x^2,4) · contrôle interne actif.".to_string()
-            };
-            ui.add(Label::new(RichText::new(hint).size(10.0).color(DIM)).wrap());
-        });
-    }
-
-    fn isolation_card(&mut self, ui: &mut Ui) {
-        let status = self.core.isolation.status(&self.core.render, &self.core.order);
-        let vc_driver_ready = self.core.virtual_cables.snapshot().driver_installed;
-        let show_cable_shortcut = matches!(
-            &status,
-            IsolationStatus::AlreadyIsolated {
-                is_virtual: false,
-                ..
-            } | IsolationStatus::DoublePlaybackRisk {
-                suggested_sink: None,
-                ..
-            }
-        );
-        let (accent, title, body, action) = match &status {
-            IsolationStatus::AlreadyIsolated {
-                sink_name,
-                is_virtual,
-                managed,
-            } => (
-                OK,
-                if *is_virtual {
-                    "Isolé (câble virtuel)"
-                } else {
-                    "Isolé (sortie muette)"
-                },
-                format!("Sortie Windows par défaut : « {sink_name} » (hors sorties DFW, aucun écho)."),
-                if *managed {
-                    Some(("Restaurer", false))
-                } else {
-                    None
-                },
-            ),
-            IsolationStatus::DoublePlaybackRisk {
-                default_name,
-                suggested_sink,
-                ..
-            } => {
-                let use_dfw_cable = vc_driver_ready
-                    && suggested_sink
-                        .as_ref()
-                        .map(|s| !s.is_virtual)
-                        .unwrap_or(true);
-                if use_dfw_cable {
-                    (
-                        WARN,
-                        "Double lecture détectée",
-                        format!(
-                            "« {default_name} » est la sortie par défaut Windows ET une sortie DFW → double lecture. Cliquez pour créer et isoler via le câble virtuel « DFW Audio »."
-                        ),
-                        Some(("Isoler", true)),
-                    )
-                } else {
-                    let text = match suggested_sink {
-                        Some(s) => format!(
-                            "« {default_name} » est la sortie par défaut Windows ET une sortie DFW → double lecture. Cliquez pour isoler via « {} »{}.",
-                            s.name,
-                            if s.is_virtual { "" } else { " (mis en muet)" }
-                        ),
-                        None => format!(
-                            "« {default_name} » reçoit le son brut ET traité. Installez le câble virtuel intégré dans « Sources & Applis »."
-                        ),
-                    };
-                    (
-                        WARN,
-                        "Double lecture détectée",
-                        text,
-                        suggested_sink.as_ref().map(|_| ("Isoler", true)),
-                    )
-                }
-            }
-            IsolationStatus::NoDefaultDevice => (
-                DIM,
-                "Isolation indisponible",
-                "Aucune sortie par défaut Windows détectée.".to_string(),
-                None,
-            ),
-        };
-
-        let mut clicked_action = false;
-        let mut open_cables = false;
-        Frame::new()
-            .fill(alpha(accent, 18))
-            .stroke(Stroke::new(1.0_f32, alpha(accent, 120)))
-            .corner_radius(CornerRadius::same(11))
-            .inner_margin(Margin::symmetric(11, 9))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(title).size(11.5).color(lighten(accent, 0.25)).strong());
-                    if let Some((lbl, highlight)) = action {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if small_chip(ui, lbl, highlight, accent).clicked() {
-                                clicked_action = true;
-                            }
-                        });
-                    }
-                });
-                ui.add(Label::new(RichText::new(body).size(10.0).color(MUTED)).wrap());
-                if show_cable_shortcut && !matches!(self.core.view, ActiveView::Sources) {
-                    ui.add_space(3.0);
-                    if small_chip(ui, "+ Câble virtuel DFW", false, VIOLET).clicked() {
-                        open_cables = true;
-                    }
-                }
-            });
-        if clicked_action {
-            self.core.toggle_isolation(false);
-        }
-        if open_cables {
-            self.core.view = ActiveView::Sources;
-        }
-    }
-
-    fn sidebar_content(&mut self, ui: &mut Ui) {
-        self.master_card(ui);
-        ui.add_space(8.0);
-        self.isolation_card(ui);
-        ui.add_space(10.0);
-
-        // Navigation principale : Sources & Applis
-        let is_sources = matches!(self.core.view, ActiveView::Sources);
-        let src_routes = self.core.engine.routes().len();
-        let src_resp = card(ACCENT, is_sources)
-            .inner_margin(Margin::symmetric(12, 9))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    let r = ui.add(
-                        Label::new(RichText::new("Sources & Applis").size(13.0).color(TEXT).strong())
-                            .sense(Sense::click()),
-                    );
-                    if r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                        self.core.view = ActiveView::Sources;
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        badge(ui, format!("{src_routes} route{}", if src_routes > 1 { "s" } else { "" }), ACCENT);
-                    });
-                });
-                ui.label(
-                    RichText::new("Routage par application, Tout le PC et câbles virtuels")
-                        .size(10.0)
-                        .color(DIM),
-                );
-            });
-        if src_resp.response.interact(Sense::click()).clicked() {
-            self.core.view = ActiveView::Sources;
-        }
-
-        ui.add_space(10.0);
-        section_label(ui, &format!("Sorties actives · {}", self.core.order.len()));
-        ui.add_space(2.0);
-
-        if self.core.order.is_empty() && self.core.failed.is_empty() {
-            Frame::new()
-                .fill(CARD)
-                .stroke(Stroke::new(1.0_f32, BORDER))
-                .corner_radius(CornerRadius::same(12))
-                .inner_margin(12)
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(
-                        RichText::new("Aucune sortie active. Ajoutez vos enceintes, casques ou caisson ci-dessous.")
-                            .size(11.0)
-                            .color(DIM),
-                    );
-                });
-        }
-
-        let ids = self.core.order.clone();
-        let mut to_remove: Option<String> = None;
-        let mut to_select: Option<String> = None;
-        let mut to_move: Option<(String, isize)> = None;
-
-        for (idx, id) in ids.iter().enumerate() {
-            let Some(ctl) = self.core.engine.output_control(id) else {
-                continue;
-            };
-            let selected = matches!(&self.core.view, ActiveView::Output(cur) if cur == id);
-            let accent = accent_for(id);
-            let name = self.core.output_display_name(id);
-            let full = self.core.device_full_name(id);
-
-            card(accent, selected)
-                .inner_margin(11)
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        let (dot, _) = ui.allocate_exact_size(vec2(9.0, 9.0), Sense::hover());
-                        ui.painter().circle_filled(dot.center(), 4.2, accent);
-                        let name_w = (ui.available_width() - 80.0).max(60.0);
-                        ui.allocate_ui_with_layout(
-                            vec2(name_w, 22.0),
-                            Layout::left_to_right(Align::Center),
-                            |ui| {
-                                let r = ui.add(
-                                    Label::new(RichText::new(&name).size(12.5).color(TEXT).strong())
-                                        .truncate()
-                                        .sense(Sense::click()),
-                                );
-                                if r.on_hover_text(&full)
-                                    .on_hover_cursor(CursorIcon::PointingHand)
-                                    .clicked()
-                                {
-                                    to_select = Some(id.clone());
-                                }
-                            },
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if icon_button(ui, "×", DIM)
-                                .on_hover_text("Retirer cette sortie")
-                                .clicked()
-                            {
-                                to_remove = Some(id.clone());
-                            }
-                            if idx + 1 < ids.len() && icon_button(ui, "v", DIM).on_hover_text("Descendre").clicked() {
-                                to_move = Some((id.clone(), 1));
-                            }
-                            if idx > 0 && icon_button(ui, "^", DIM).on_hover_text("Monter").clicked() {
-                                to_move = Some((id.clone(), -1));
-                            }
-                        });
-                    });
-
-                    let dev_info = self.core.device_info(id);
-                    let live_info = ctl.info();
-                    let quality_line = match (dev_info, &live_info) {
-                        (_, Some(info)) if info.mode_label.starts_with("Exclusif") => format!(
-                            "{} · {} · {}",
-                            info.compact_format_label,
-                            info.mode_label,
-                            fmt_ms(info.period_ms())
-                        ),
-                        (Some(dev), Some(info)) => format!(
-                            "{} · {} · {}",
-                            dev.compact_quality_summary(),
-                            info.mode_label,
-                            fmt_ms(info.period_ms())
-                        ),
-                        (Some(dev), None) => format!("{} · démarrage…", dev.compact_quality_summary()),
-                        (None, Some(info)) => format!(
-                            "{} · {} · {}",
-                            info.compact_format_label,
-                            info.mode_label,
-                            fmt_ms(info.period_ms())
-                        ),
-                        (None, None) => "démarrage…".to_string(),
-                    };
-                    let mut hover_tip = full.clone();
-                    if let Some(info) = &live_info {
-                        hover_tip.push_str(&format!(
-                            "\nFlux actif : {} ({})",
-                            info.format_label, info.mode_label
-                        ));
-                        hover_tip.push_str(&format!(
-                            "\nDSP interne : {} kHz · 64 bits",
-                            crate::audio::format::format_khz(info.sample_rate)
-                        ));
-                    }
-                    if let Some(dev) = dev_info {
-                        hover_tip.push_str(&format!("\nQualité Windows : {}", dev.quality_summary()));
-                        if let Some(sup) = dev.supported_summary() {
-                            hover_tip.push_str(&format!("\nFormats supportés : {sup}"));
-                        }
-                    }
-                    ui.label(RichText::new(quality_line).size(10.0).color(DIM))
-                        .on_hover_text(hover_tip);
-
-                    let avail = ui.available_width();
-                    let gain = ctl.gain();
-                    let muted = ctl.mute();
-                    let val_txt = if muted { "muet".to_string() } else { fmt_gain(gain) };
-                    ui.horizontal(|ui| {
-                        let mut g = gain;
-                        slider(
-                            ui,
-                            &mut g,
-                            SliderSpec::linear(0.0, MAX_GAIN, 1.0),
-                            accent,
-                            avail - 68.0,
-                            22.0,
-                        );
-                        if (g - gain).abs() > 1e-6 {
-                            ctl.set_gain(g);
-                        }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(val_txt)
-                                    .size(10.5)
-                                    .color(if muted { WARN } else { MUTED })
-                                    .monospace(),
-                            );
-                        });
-                    });
-
-                    let peak = self.smooth_peaks.entry(id.clone()).or_insert(0.0);
-                    let live = ctl.peak();
-                    *peak = if live >= *peak { live } else { *peak * 0.86 };
-                    mini_meter(ui, *peak, accent, avail, 3.0);
-                });
-            ui.add_space(2.0);
-        }
-        if let Some(id) = to_remove {
-            self.remove_output(&id);
-        } else if let Some((id, d)) = to_move {
-            self.move_output(&id, d);
-        } else if let Some(id) = to_select {
-            self.core.view = ActiveView::Output(id);
-        }
-
-        // Sorties en échec
-        if !self.core.failed.is_empty() {
-            ui.add_space(6.0);
-            section_label(ui, "À réessayer · reconnexion auto");
-            let fids: Vec<String> = self.core.failed.iter().map(|f| f.id.clone()).collect();
-            for id in fids {
-                let name = self.core.output_display_name(&id);
-                let mut retry = false;
-                let mut drop_it = false;
-                Frame::new()
-                    .fill(alpha(DANGER, 14))
-                    .stroke(Stroke::new(1.0_f32, alpha(DANGER, 120)))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(10)
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        let r = ui.add(
-                            Label::new(RichText::new(&name).size(12.0).color(TEXT).strong())
-                                .sense(Sense::click()),
-                        );
-                        if r.clicked() {
-                            self.core.view = ActiveView::Failed(id.clone());
-                        }
-                        ui.horizontal(|ui| {
-                            if small_chip(ui, "Réessayer", true, ACCENT).clicked() {
-                                retry = true;
-                            }
-                            if small_chip(ui, "Retirer", false, DANGER).clicked() {
-                                drop_it = true;
-                            }
-                        });
-                    });
-                if retry {
-                    self.core.retry_failed(&id, false);
-                } else if drop_it {
-                    self.remove_failed(&id);
-                }
-                ui.add_space(2.0);
-            }
-        }
-
-        // Ajouter une sortie
-        ui.add_space(8.0);
-        let available: Vec<DeviceInfo> = self
+    fn export_profile_dialog(&mut self) {
+        let name = self
             .core
-            .render
+            .active_profile
+            .clone()
+            .unwrap_or_else(|| "dfw-audio-profil".into());
+        let prof = self.core.snapshot_profile(name.clone());
+        let json = prof.to_json();
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Exporter le profil audio")
+            .set_file_name(&format!("{name}.json"))
+            .add_filter("Profil JSON", &["json"])
+            .save_file()
+        {
+            match std::fs::write(&path, json.as_bytes()) {
+                Ok(()) => self
+                    .core
+                    .set_info(format!("Profil exporté vers {}", path.display())),
+                Err(e) => self.core.set_error(format!("Export impossible : {e}")),
+            }
+        }
+    }
+
+    fn import_profile_dialog(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Importer un profil audio")
+            .add_filter("Profil JSON", &["json"])
+            .pick_file()
+        {
+            let text = match std::fs::read_to_string(&path) {
+                Ok(t) => t,
+                Err(e) => {
+                    self.core.set_error(format!("Lecture impossible : {e}"));
+                    return;
+                }
+            };
+            match Profile::from_json(&text) {
+                Ok(prof) => {
+                    let name = prof.name.clone();
+                    if let Some(existing) = self.core.profiles.iter_mut().find(|p| p.name == name) {
+                        *existing = prof;
+                    } else {
+                        self.core.profiles.push(prof);
+                    }
+                    self.core.apply_profile_by_name(&name, false);
+                    self.smooth_peaks.clear();
+                    self.alias_edits.clear();
+                }
+                Err(e) => self.core.set_error(e),
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ modale des profils
+
+    fn profiles_modal(&mut self, ui: &mut Ui) {
+        let screen = ui.screen();
+        let (w, h) = (screen.w, screen.h);
+        ui.fill(Rect::new(0.0, 0.0, w, h), 0.0, alpha(BG, 226));
+        let pw = (w - 32.0).clamp(280.0, 470.0);
+        let list_n = self.core.profiles.len().max(1) as f32;
+        let ph = (h - 48.0)
+            .min(430.0 + list_n.min(4.0) * 38.0)
+            .max(300.0)
+            .min(h - 24.0);
+        let panel = Rect::new((w - pw) * 0.5, (h - ph) * 0.5, pw, ph);
+        ui.shadow(panel, 18.0, 14.0, 40.0, Color::BLACK.alpha(0.5));
+        ui.fill(panel, 18.0, CARD);
+        ui.stroke(panel, 18.0, 1.0, BORDER);
+
+        let mut close = self.escape_pressed;
+        self.escape_pressed = false;
+        let mut load: Option<String> = None;
+        let mut del: Option<String> = None;
+        let mut update_active = false;
+        let mut do_save = false;
+        let mut do_export = false;
+        let mut do_import = false;
+
+        let inner = panel.shrink(24.0);
+        let profiles: Vec<(String, bool)> = self
+            .core
+            .profiles
             .iter()
-            .filter(|d| !self.core.order.contains(&d.id) && !self.core.failed.iter().any(|f| f.id == d.id))
-            .cloned()
+            .map(|p| {
+                (
+                    p.name.clone(),
+                    self.core.active_profile.as_deref() == Some(p.name.as_str()),
+                )
+            })
             .collect();
-        section_label(ui, &format!("Ajouter une sortie · {}", available.len()));
-        let mut to_add: Option<String> = None;
-        for dev in &available {
-            Frame::new()
-                .fill(CARD)
-                .stroke(Stroke::new(1.0_f32, BORDER))
-                .corner_radius(CornerRadius::same(9))
-                .inner_margin(Margin::symmetric(9, 6))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        let text_w = (ui.available_width() - 34.0).max(80.0);
-                        ui.allocate_ui_with_layout(
-                            vec2(text_w, 34.0),
-                            Layout::top_down(Align::LEFT),
-                            |ui| {
-                                ui.spacing_mut().item_spacing.y = 1.0;
-                                ui.add(
-                                    Label::new(RichText::new(dev.short_name()).size(12.0).color(TEXT))
-                                        .truncate(),
+        let active_name = self.core.active_profile.clone();
+
+        ui.at(inner, |ui| {
+            let full_w = ui.available_width();
+            ui.row(|ui| {
+                let cw = small_chip_w("Fermer");
+                let _ = text_fixed(ui, (full_w - cw - 8.0).max(80.0), "Profils", 20.0, Weight::Semibold, TEXT);
+                push_right(ui, cw);
+                if small_chip(ui, "Fermer", false, MUTED).clicked {
+                    close = true;
+                }
+            });
+            text(
+                ui,
+                "Choisissez un profil à appliquer immédiatement (sorties, routage, EQ, isolation).",
+                11.5,
+                Weight::Regular,
+                MUTED,
+            );
+
+            if profiles.is_empty() {
+                panel_block(ui, 44.0, CARD_HI, BORDER, 10.0, 12.0, |ui| {
+                    text(ui, "Aucun profil enregistré.", 11.5, Weight::Regular, DIM);
+                });
+            } else {
+                let list_h = ((profiles.len() as f32) * 38.0).clamp(40.0, 152.0);
+                ui.scroll(list_h, false, |ui| {
+                    for (name, active) in &profiles {
+                        let (clicked_load, clicked_del) =
+                            ui.keyed(("prof_row", name.as_str()), |ui| {
+                                panel_row(
+                                    ui,
+                                    34.0,
+                                    if *active { alpha(ACCENT, 32) } else { CARD_HI },
+                                    if *active { alpha(ACCENT, 160) } else { BORDER },
+                                    9.0,
+                                    10.0,
+                                    |ui| {
+                                        let iw = ui.available_width();
+                                        let bw = 26.0;
+                                        let r = link_text(
+                                            ui,
+                                            (iw - bw - 8.0).max(40.0),
+                                            name,
+                                            12.5,
+                                            if *active {
+                                                Weight::Semibold
+                                            } else {
+                                                Weight::Medium
+                                            },
+                                            if *active { lighten(ACCENT, 0.35) } else { TEXT },
+                                        );
+                                        push_right(ui, bw);
+                                        let d = icon_button(ui, "×", DIM);
+                                        ui.tooltip(&d, "Supprimer ce profil");
+                                        (r.clicked, d.clicked)
+                                    },
                                 )
-                                .on_hover_text(&dev.name);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 4.0;
-                                    ui.label(
-                                        RichText::new(dev.compact_quality_summary())
-                                            .size(10.0)
-                                            .color(DIM),
-                                    );
-                                    if dev.is_virtual {
-                                        badge(ui, "virtuel", VIOLET);
-                                    }
-                                    if dev.is_default {
-                                        badge(ui, "défaut", ACCENT);
-                                    }
-                                });
-                            },
-                        );
-                        if icon_button(ui, "+", ACCENT).clicked() {
-                            to_add = Some(dev.id.clone());
+                            });
+                        if clicked_del {
+                            del = Some(name.clone());
+                        } else if clicked_load {
+                            load = Some(name.clone());
                         }
-                    });
+                    }
                 });
-            ui.add_space(2.0);
-        }
-        if let Some(id) = to_add {
-            self.add_output(id);
-        }
+            }
 
-        // Lancement & options système
-        ui.add_space(8.0);
-        section_label(ui, "Système");
-        Frame::new()
-            .fill(CARD)
-            .stroke(Stroke::new(1.0_f32, BORDER))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::symmetric(10, 8))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    if switch(ui, self.core.autostart, ACCENT).clicked() {
-                        self.toggle_autostart();
-                    }
-                    ui.label(RichText::new("Démarrer avec Windows").size(11.5).color(TEXT));
-                });
-                ui.horizontal(|ui| {
-                    if switch(ui, self.core.start_minimized, ACCENT).clicked() {
-                        self.core.start_minimized = !self.core.start_minimized;
-                        autostart::sync_if_enabled(self.core.start_minimized);
-                    }
-                    ui.label(RichText::new("Démarrer réduit en tray").size(11.5).color(TEXT));
-                });
-                ui.horizontal(|ui| {
-                    let tip = "Supprime le délai artificiel Windows Explorer (~10 s) au démarrage de session (HKCU\\...\\Explorer\\Serialize\\StartupDelayInMSec = 0 et WaitForIdleState = 0, sans droits admin). S'applique à toutes vos apps en démarrage HKCU\\Run.";
-                    if switch(ui, self.core.fast_boot, OK)
-                        .on_hover_text(tip)
-                        .clicked()
-                    {
-                        self.toggle_fast_boot();
-                    }
-                    ui.label(RichText::new("Démarrage immédiat (sans délai)").size(11.5).color(TEXT))
-                        .on_hover_text(tip);
-                });
-                ui.horizontal(|ui| {
-                    if switch(ui, self.core.auto_isolate, OK).clicked() {
-                        self.core.auto_isolate = !self.core.auto_isolate;
-                    }
-                    ui.label(RichText::new("Isoler automatiquement").size(11.5).color(TEXT));
-                });
-                ui.horizontal(|ui| {
-                    if switch(ui, self.core.global_hotkeys, VIOLET).clicked() {
-                        self.core.global_hotkeys = !self.core.global_hotkeys;
-                        if let Some(tray) = &self.core.tray {
-                            tray.set_hotkeys_enabled(self.core.global_hotkeys);
-                        }
-                    }
-                    ui.label(RichText::new("Raccourci Ctrl+Alt+M (muet)").size(11.5).color(TEXT));
-                });
+            if let Some(active) = &active_name {
+                let label = format!("Mettre à jour « {active} »");
+                if Button::new(&label)
+                    .secondary()
+                    .full_width()
+                    .show(ui)
+                    .clicked
+                {
+                    update_active = true;
+                }
+            }
+
+            ui.divider();
+            text(ui, "Enregistrer l'état actuel :", 10.5, Weight::Regular, DIM);
+            let scw = small_chip_w("Sauver");
+            let mut submitted = false;
+            ui.row(|ui| {
+                let tf_w = (full_w - scw - 8.0).max(80.0);
+                let resp = TextField::new(&mut self.new_profile_name)
+                    .placeholder("Nom du profil")
+                    .width(tf_w)
+                    .show(ui);
+                if resp.clicked {
+                    submitted = true;
+                }
+                if small_chip(ui, "Sauver", false, ACCENT).clicked {
+                    submitted = true;
+                }
             });
-    }
-
-    fn toggle_autostart(&mut self) {
-        let want = !self.core.autostart;
-        match autostart::set(want, self.core.start_minimized) {
-            Ok(()) => {
-                self.core.autostart = autostart::is_enabled();
-                self.core.set_info(if self.core.autostart {
-                    "Démarrage avec Windows activé."
-                } else {
-                    "Démarrage avec Windows désactivé."
-                });
+            if submitted && !self.new_profile_name.trim().is_empty() {
+                do_save = true;
             }
-            Err(e) => {
-                self.core.autostart = autostart::is_enabled();
-                self.core.set_error(format!("Démarrage avec Windows : {e}"));
-            }
-        }
-    }
-
-    fn toggle_fast_boot(&mut self) {
-        let want = !self.core.fast_boot;
-        match autostart::set_fast_boot(want) {
-            Ok(()) => {
-                self.core.fast_boot = autostart::is_fast_boot_enabled();
-                self.core.set_info(if self.core.fast_boot {
-                    "Délai Windows au démarrage supprimé (StartupDelayInMSec = 0)."
-                } else {
-                    "Délai Windows par défaut restauré."
-                });
-            }
-            Err(e) => {
-                self.core.fast_boot = autostart::is_fast_boot_enabled();
-                self.core.set_error(format!("Démarrage immédiat : {e}"));
-            }
-        }
-    }
-
-    // ------------------------------------------------------------ zone centrale
-
-    fn main_area(&mut self, ctx: &egui::Context) {
-        egui::CentralPanel::default()
-            .frame(Frame::new().fill(BG).inner_margin(Margin::symmetric(18, 14)))
-            .show(ctx, |ui| {
-                ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| match self.core.view.clone() {
-                        ActiveView::Sources => self.sources_view(ui),
-                        ActiveView::Output(id) => {
-                            if self.core.engine.has_output(&id) {
-                                self.detail_view(ui, &id);
-                            } else {
-                                self.core.view = ActiveView::Sources;
-                                self.sources_view(ui);
-                            }
-                        }
-                        ActiveView::Failed(id) => self.failed_view(ui, &id),
-                    });
+            ui.row(|ui| {
+                if small_chip(ui, "Exporter…", false, MUTED).clicked {
+                    do_export = true;
+                }
+                if small_chip(ui, "Importer…", false, MUTED).clicked {
+                    do_import = true;
+                }
             });
+            if Button::new("Fermer").outline().full_width().show(ui).clicked {
+                close = true;
+            }
+        });
+
+        // Clic en dehors du panneau : fermeture.
+        if let (Some(p), true) = (ui.input().pointer, ui.input().pressed) {
+            if !panel.contains(p) {
+                close = true;
+            }
+        }
+
+        if update_active {
+            if let Some(n) = self.core.active_profile.clone() {
+                self.core.save_current_as_profile(n);
+                self.new_profile_name.clear();
+            }
+        }
+        if do_save {
+            let n = self.new_profile_name.trim().to_string();
+            if !n.is_empty() {
+                self.core.save_current_as_profile(n);
+                self.new_profile_name.clear();
+                close = true;
+            }
+        }
+        if let Some(n) = del {
+            self.core.delete_profile(&n);
+        }
+        if let Some(n) = load {
+            self.core.apply_profile_by_name(&n, false);
+            self.smooth_peaks.clear();
+            self.alias_edits.clear();
+            self.new_profile_name.clear();
+            close = true;
+        }
+        if do_export {
+            self.export_profile_dialog();
+            close = true;
+        }
+        if do_import {
+            self.import_profile_dialog();
+            close = true;
+        }
+        if close {
+            self.profile_menu_open = false;
+        }
     }
+
+    // ------------------------------------------------------------ toast
+
+    fn toast_ui(&mut self, ui: &mut Ui, w: f32, h: f32) {
+        let Some(t) = &self.core.toast else {
+            return;
+        };
+        if t.at.elapsed() > Duration::from_secs(7) {
+            self.core.toast = None;
+            return;
+        }
+        let color = match t.kind {
+            ToastKind::Info => ACCENT,
+            ToastKind::Error => DANGER,
+        };
+        let text = t.text.clone();
+        let max_text_w = (w - 120.0).clamp(180.0, 440.0);
+        let lines = wrap(&text, 12.0, Weight::Regular, max_text_w);
+        let text_w = lines
+            .iter()
+            .map(|l| measure(l, 12.0, Weight::Regular))
+            .fold(0.0f32, f32::max)
+            .max(80.0);
+        let bw = text_w + 64.0;
+        let bh = 20.0 + lines.len() as f32 * 18.0;
+        let rect = Rect::new(w - 18.0 - bw, h - 16.0 - bh, bw, bh);
+        ui.fill(rect, 12.0, Color::hex(0x171E29));
+        ui.stroke(rect, 12.0, 1.0, alpha(color, 190));
+        ui.fill(
+            Rect::from_center(vec2(rect.x + 23.0, rect.y + 19.0), 8.0, 8.0),
+            4.0,
+            color,
+        );
+        for (i, line) in lines.iter().enumerate() {
+            let y = rect.y + 10.0 + i as f32 * 18.0;
+            ui.text_in(
+                Rect::new(rect.x + 38.0, y, rect.w - 50.0, 18.0),
+                line,
+                12.0,
+                Weight::Regular,
+                TEXT,
+                Align::Left,
+            );
+        }
+    }
+
+    // ------------------------------------------------------------ vue Sources & Applis
 
     fn sources_view(&mut self, ui: &mut Ui) {
-        ui.label(
-            RichText::new("Sources & Routage par application")
-                .size(22.0)
-                .color(TEXT)
-                .strong(),
+        view_header(
+            ui,
+            "Sources & Routage par application",
+            "Aiguillez chaque application (Discord, Spotify, jeu, navigateur…) ou le reste du PC vers une ou plusieurs sorties avec leurs propres EQ et filtres.",
         );
-        ui.label(
-            RichText::new("Aiguillez chaque application (Discord, Spotify, jeu, navigateur…) ou le reste du PC vers une ou plusieurs sorties avec leurs propres EQ et filtres.")
-                .size(12.0)
-                .color(MUTED),
-        );
-        ui.add_space(10.0);
 
-        // Bannière d'isolation si risque de double lecture
+        // Bannière d'isolation si risque de double lecture.
         if let IsolationStatus::DoublePlaybackRisk {
             default_name,
             suggested_sink,
@@ -1162,52 +1603,53 @@ impl App {
                     .as_ref()
                     .map(|s| !s.is_virtual)
                     .unwrap_or(true);
+            let body = format!(
+                "Windows continue d'envoyer le son brut vers « {default_name} » pendant que DFW Audio Router diffuse sa version traitée dessus. Pour entendre uniquement le son traité, créez le câble virtuel intégré ci-dessous (sans pilote audio custom) ou basculez vers une sortie secondaire mise en muet."
+            );
+            let chip_label: Option<String> = if use_dfw_cable {
+                Some("Créer et isoler via « DFW Audio »".to_string())
+            } else {
+                suggested_sink
+                    .as_ref()
+                    .map(|s| format!("Isoler via {}", s.name))
+            };
+            let w = ui.available_width();
+            let pad = 14.0;
+            let inner_w = (w - pad * 2.0).max(80.0);
+            let chip_shown = chip_label
+                .as_ref()
+                .map(|l| ellipsize(l, 12.5, Weight::Medium, (inner_w * 0.42).max(120.0)).into_owned());
+            let cw = chip_shown.as_ref().map(|l| chip_w(l)).unwrap_or(0.0);
+            let title_w = (inner_w - if chip_shown.is_some() { cw + 8.0 } else { 0.0 }).max(80.0);
+            let lines = wrapped_lines(&body, 11.5, Weight::Regular, inner_w);
+            let bh = pad * 2.0 + 32.0 + 8.0 + lines as f32 * line_height(11.5);
             let mut click_iso = false;
-            card(WARN, true).inner_margin(14).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new("Double lecture détectée sur votre sortie par défaut")
-                                .size(13.5)
-                                .color(lighten(WARN, 0.2))
-                                .strong(),
-                        );
-                        ui.add(
-                            Label::new(
-                                RichText::new(format!(
-                                    "Windows continue d'envoyer le son brut vers « {default_name} » pendant que DFW Audio Router diffuse sa version traitée dessus. Pour entendre uniquement le son traité, créez le câble virtuel intégré ci-dessous (sans pilote audio custom) ou basculez vers une sortie secondaire mise en muet."
-                                ))
-                                .size(11.5)
-                                .color(MUTED),
-                            )
-                            .wrap(),
-                        );
-                    });
-                    if use_dfw_cable {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if chip(ui, "Créer et isoler via « DFW Audio »", true, WARN).clicked() {
-                                click_iso = true;
-                            }
-                        });
-                    } else if let Some(sink) = &suggested_sink {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if chip(ui, format!("Isoler via {}", sink.name), true, WARN).clicked() {
-                                click_iso = true;
-                            }
-                        });
+            panel_block(ui, bh, alpha(WARN, 22), alpha(WARN, 140), 12.0, pad, |ui| {
+                ui.row(|ui| {
+                    let _ = text_fixed(
+                        ui,
+                        title_w,
+                        "Double lecture détectée sur votre sortie par défaut",
+                        13.5,
+                        Weight::Semibold,
+                        lighten(WARN, 0.2),
+                    );
+                    if let Some(lbl) = &chip_shown {
+                        push_right(ui, cw);
+                        if chip(ui, lbl, true, WARN).clicked {
+                            click_iso = true;
+                        }
                     }
                 });
+                text(ui, &body, 11.5, Weight::Regular, MUTED);
             });
             if click_iso {
                 self.core.toggle_isolation(false);
             }
-            ui.add_space(10.0);
         }
 
         // --- Routes actives
         section_label(ui, "Routes actives (matrice sources -> sorties)");
-        ui.add_space(2.0);
         let app_override = self.core.engine.has_individual_app_routes();
         let routes = self.core.engine.routes();
         let out_ids = self.core.order.clone();
@@ -1215,7 +1657,9 @@ impl App {
         for route in &routes {
             let status = self.core.engine.route_status(&route.id);
             let title = match &route.target {
-                CaptureTarget::Input { device_id } => format!("Entrée · {}", self.core.device_name(device_id)),
+                CaptureTarget::Input { device_id } => {
+                    format!("Entrée · {}", self.core.device_name(device_id))
+                }
                 CaptureTarget::Loopback { device_id } => {
                     format!("Loopback · {}", self.core.device_name(device_id))
                 }
@@ -1227,144 +1671,198 @@ impl App {
                 CaptureTarget::Input { .. } => VIOLET,
                 CaptureTarget::Loopback { .. } => WARN,
             };
+            let status_lbl = if !route.enabled {
+                "en pause"
+            } else if status.is_waiting {
+                "en attente"
+            } else {
+                "active"
+            };
+            let status_col = if route.enabled && !status.is_waiting {
+                accent
+            } else {
+                DIM
+            };
+            let mute_lbl = if route.mute { "Muet" } else { "Mute" };
+            let delete_r = !route.target.is_system();
 
-            card(accent, route.enabled).inner_margin(13).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    if switch(ui, route.enabled, accent).clicked() {
-                        self.core.engine.set_route_enabled(&route.id, !route.enabled);
-                    }
-                    ui.label(RichText::new(&title).size(13.5).color(TEXT).strong());
-                    badge(
-                        ui,
-                        if !route.enabled {
-                            "en pause"
-                        } else if status.is_waiting {
-                            "en attente"
-                        } else {
-                            "active"
-                        },
-                        if route.enabled && !status.is_waiting {
-                            accent
-                        } else {
-                            DIM
-                        },
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if !route.target.is_system() {
-                            if small_chip(ui, "Supprimer", false, DANGER).clicked() {
+            ui.keyed(("route_card", route.id.as_str()), |ui| {
+                ui.card(|ui| {
+                    let w = ui.available_width();
+                    let bw = badge_w(status_lbl);
+                    let mute_w = small_chip_w(mute_lbl);
+                    let del_w = small_chip_w("Supprimer");
+                    let right_w = if delete_r { del_w + 8.0 + mute_w } else { mute_w };
+                    let title_w = (w - 46.0 - 8.0 - 8.0 - bw - 8.0 - right_w - 8.0).max(60.0);
+                    ui.row(|ui| {
+                        if let Some(v) = compact_toggle(ui, route.enabled) {
+                            self.core.engine.set_route_enabled(&route.id, v);
+                        }
+                        let _ = text_fixed(ui, title_w, &title, 13.5, Weight::Semibold, TEXT);
+                        let _ = badge(ui, status_lbl, status_col);
+                        push_right(ui, right_w);
+                        if delete_r {
+                            if small_chip(ui, "Supprimer", false, DANGER).clicked {
                                 self.core.engine.remove_route(&route.id);
                             }
                         }
-                        if small_chip(
-                            ui,
-                            if route.mute { "Muet" } else { "Mute" },
-                            route.mute,
-                            WARN,
-                        )
-                        .clicked()
-                        {
+                        if small_chip(ui, mute_lbl, route.mute, WARN).clicked {
                             self.core.engine.set_route_mute(&route.id, !route.mute);
                         }
                     });
-                });
-                ui.label(RichText::new(&status.detail).size(10.5).color(DIM));
+                    let _ = text_fixed(ui, w, &status.detail, 10.5, Weight::Regular, DIM);
 
-                ui.add_space(3.0);
-                // Matrice de sorties cibles
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Vers :").size(11.0).color(MUTED));
-                    if out_ids.is_empty() {
-                        ui.label(
-                            RichText::new("(ajoutez une sortie dans la colonne de gauche)")
-                                .size(11.0)
-                                .color(DIM),
-                        );
-                    } else {
-                        if small_chip(ui, "Toutes", route.route_to_all, accent).clicked() {
-                            self.core
-                                .engine
-                                .set_route_all_outputs(&route.id, !route.route_to_all);
-                        }
-                        for oid in &out_ids {
-                            let active = route.route_to_all
-                                || route.outputs.iter().any(|x| x == oid);
-                            let name = self.core.output_display_name(oid);
-                            if small_chip(ui, name, active, accent_for(oid)).clicked() {
-                                self.core.engine.toggle_route_output(&route.id, oid, &out_ids);
+                    ui.wrap(|ui| {
+                        let _ = text_fixed(ui, 46.0, "Vers :", 11.0, Weight::Regular, MUTED);
+                        if out_ids.is_empty() {
+                            text(
+                                ui,
+                                "(ajoutez une sortie dans la colonne de gauche)",
+                                11.0,
+                                Weight::Regular,
+                                DIM,
+                            );
+                        } else {
+                            if small_chip(ui, "Toutes", route.route_to_all, accent).clicked {
+                                self.core
+                                    .engine
+                                    .set_route_all_outputs(&route.id, !route.route_to_all);
+                            }
+                            for oid in &out_ids {
+                                let active = route.route_to_all
+                                    || route.outputs.iter().any(|x| x == oid);
+                                let raw = self.core.output_display_name(oid);
+                                let name =
+                                    ellipsize(&raw, 11.5, Weight::Medium, 112.0).into_owned();
+                                if small_chip(ui, &name, active, accent_for(oid)).clicked {
+                                    self.core
+                                        .engine
+                                        .toggle_route_output(&route.id, oid, &out_ids);
+                                }
                             }
                         }
-                    }
-                });
+                    });
 
-                // Gain d'entrée de la route
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Gain route").size(11.0).color(MUTED));
-                    let mut db = route.gain_db;
-                    let sw = (ui.available_width() - 80.0).max(90.0).min(260.0);
-                    slider(ui, &mut db, SliderSpec::linear(-24.0, 24.0, 0.0), accent, sw, 22.0);
-                    if (db - route.gain_db).abs() > 1e-4 {
-                        self.core.engine.set_route_gain_db(&route.id, db);
-                    }
-                    ui.label(RichText::new(fmt_db(db)).size(11.0).color(MUTED).monospace());
-                });
+                    ui.row(|ui| {
+                        let _ = text_fixed(ui, 78.0, "Gain route", 11.0, Weight::Regular, MUTED);
+                        let mut db = route.gain_db;
+                        let _ = Slider::new(&mut db, -24.0..=24.0)
+                            .width(180.0)
+                            .show(ui);
+                        if (db - route.gain_db).abs() > 1e-4 {
+                            self.core.engine.set_route_gain_db(&route.id, db);
+                        }
+                        let _ = text_right(ui, 64.0, &fmt_db(db), 11.0, Weight::Medium, MUTED);
+                    });
+                })
             });
-            ui.add_space(4.0);
         }
 
-        ui.add_space(10.0);
-
         // --- Applications audio détectées
-        card(OK, false).inner_margin(14).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                section_label(ui, "Applications audio détectées");
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if small_chip(ui, "Rafraîchir", false, OK).clicked() {
+        ui.keyed("apps_card", |ui| {
+            ui.card(|ui| {
+                let w = ui.available_width();
+                ui.row(|ui| {
+                    let cw = small_chip_w("Rafraîchir");
+                    let rect = text_fixed(ui, (w - cw - 8.0).max(80.0), "Applications audio détectées", 10.5, Weight::Semibold, DIM);
+                    let _ = rect;
+                    push_right(ui, cw);
+                    if small_chip(ui, "Rafraîchir", false, OK).clicked {
                         self.core.request_apps();
                     }
                 });
-            });
-            let apps = self.core.engine.cached_apps.clone();
-            let existing_ids: Vec<String> = self.core.engine.routes().into_iter().map(|r| r.id).collect();
-            if apps.is_empty() {
-                ui.label(
-                    RichText::new("Aucune session audio tierce détectée pour l'instant. Lancez un son (Spotify, Discord, navigateur…) ou ajoutez un .exe ci-dessous.")
-                        .size(11.5)
-                        .color(DIM),
-                );
-            } else {
-                for app in apps {
-                    let rid = format!("app:{}", app.exe_name.to_lowercase());
-                    let already = existing_ids.contains(&rid);
-                    ui.horizontal(|ui| {
-                        let dot_color = if app.active { OK } else { DIM };
-                        let (dot, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
-                        ui.painter().circle_filled(dot.center(), 3.5, dot_color);
-                        ui.label(RichText::new(&app.display_name).size(12.5).color(TEXT).strong());
-                        ui.label(RichText::new(format!("({})", app.exe_name)).size(10.5).color(DIM));
-                        if app.active {
-                            badge(ui, "audio actif", OK);
-                        }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if already {
-                                badge(ui, "routée", ACCENT);
-                            } else if small_chip(ui, "+ Router cette appli", true, OK).clicked() {
-                                self.core.add_app_route(app.exe_name.clone(), app.display_name.clone());
-                            }
+                let apps = self.core.engine.cached_apps.clone();
+                let existing_ids: Vec<String> =
+                    self.core.engine.routes().into_iter().map(|r| r.id).collect();
+                if apps.is_empty() {
+                    text(
+                        ui,
+                        "Aucune session audio tierce détectée pour l'instant. Lancez un son (Spotify, Discord, navigateur…) ou ajoutez un .exe ci-dessous.",
+                        11.5,
+                        Weight::Regular,
+                        DIM,
+                    );
+                } else {
+                    for app in apps {
+                        let rid = format!("app:{}", app.exe_name.to_lowercase());
+                        let already = existing_ids.contains(&rid);
+                        let right_lbl = if already {
+                            None
+                        } else {
+                            Some("+ Router cette appli")
+                        };
+                        let right_w = if already {
+                            badge_w("routée")
+                        } else {
+                            small_chip_w(right_lbl.unwrap_or(""))
+                        };
+                        let active_bw = if app.active { badge_w("audio actif") } else { 0.0 };
+                        let extra = if app.active { active_bw + 8.0 } else { 0.0 };
+                        let budget = (w - 32.0 - right_w - extra).max(80.0);
+                        let disp_w = measure(&app.display_name, 12.5, Weight::Semibold)
+                            .min(budget * 0.6)
+                            .max(40.0);
+                        let exe_str = format!("({})", app.exe_name);
+                        let exe_w = (budget - disp_w - 8.0)
+                            .min(measure(&exe_str, 10.5, Weight::Regular))
+                            .max(30.0);
+                        ui.keyed(("app_row", app.exe_name.as_str()), |ui| {
+                            ui.row(|ui| {
+                                dot(ui, 8.0, if app.active { OK } else { DIM });
+                                let _ = text_fixed(
+                                    ui,
+                                    disp_w,
+                                    &app.display_name,
+                                    12.5,
+                                    Weight::Semibold,
+                                    TEXT,
+                                );
+                                let _ = text_fixed(
+                                    ui,
+                                    exe_w,
+                                    &exe_str,
+                                    10.5,
+                                    Weight::Regular,
+                                    DIM,
+                                );
+                                if app.active {
+                                    let _ = badge(ui, "audio actif", OK);
+                                }
+                                push_right(ui, right_w);
+                                if already {
+                                    let _ = badge(ui, "routée", ACCENT);
+                                } else if small_chip(
+                                    ui,
+                                    right_lbl.unwrap_or(""),
+                                    true,
+                                    OK,
+                                )
+                                .clicked
+                                {
+                                    self.core.add_app_route(
+                                        app.exe_name.clone(),
+                                        app.display_name.clone(),
+                                    );
+                                }
+                            });
                         });
-                    });
+                    }
                 }
-            }
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Ajouter par .exe :").size(11.0).color(MUTED));
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.manual_exe_input)
-                        .desired_width(180.0)
-                        .hint_text("ex. spotify.exe"),
-                );
-                if small_chip(ui, "Ajouter", false, OK).clicked() {
+                let mut add_clicked = false;
+                ui.row(|ui| {
+                    let _ = text_fixed(ui, 96.0, "Ajouter par .exe :", 11.0, Weight::Regular, MUTED);
+                    let resp = TextField::new(&mut self.manual_exe_input)
+                        .placeholder("ex. spotify.exe")
+                        .width(180.0)
+                        .show(ui);
+                    if resp.clicked {
+                        add_clicked = true;
+                    }
+                    if small_chip(ui, "Ajouter", false, OK).clicked {
+                        add_clicked = true;
+                    }
+                });
+                if add_clicked {
                     let raw = self.manual_exe_input.trim().to_string();
                     if !raw.is_empty() {
                         let exe = if raw.to_lowercase().ends_with(".exe") {
@@ -1377,49 +1875,45 @@ impl App {
                         self.manual_exe_input.clear();
                     }
                 }
-            });
+            })
         });
 
-        ui.add_space(10.0);
-
-        // --- Câbles virtuels intégrés (USB Audio Class 2.0 via usbip-win2)
+        // --- Câbles virtuels intégrés
         self.virtual_cables_card(ui);
 
-        ui.add_space(10.0);
-
         // --- Entrées virtuelles, micros et loopbacks
-        card(VIOLET, false).inner_margin(14).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            section_label(ui, "Ajouter une entrée virtuelle, micro ou loopback");
-            ui.add_space(3.0);
-            let mut add_target: Option<CaptureTarget> = None;
-            ui.horizontal_wrapped(|ui| {
-                for dev in &self.core.capture {
-                    let lbl = if dev.is_virtual {
-                        format!("+ {} (virtuel)", dev.short_name())
-                    } else {
-                        format!("+ {}", dev.short_name())
-                    };
-                    if small_chip(ui, lbl, false, VIOLET).clicked() {
-                        add_target = Some(CaptureTarget::Input {
-                            device_id: dev.id.clone(),
-                        });
+        ui.keyed("inputs_card", |ui| {
+            ui.card(|ui| {
+                section_label(ui, "Ajouter une entrée virtuelle, micro ou loopback");
+                let mut add_target: Option<CaptureTarget> = None;
+                ui.wrap(|ui| {
+                    for dev in &self.core.capture {
+                        let raw = if dev.is_virtual {
+                            format!("+ {} (virtuel)", dev.short_name())
+                        } else {
+                            format!("+ {}", dev.short_name())
+                        };
+                        let lbl = ellipsize(&raw, 11.5, Weight::Medium, 190.0).into_owned();
+                        if small_chip(ui, &lbl, false, VIOLET).clicked {
+                            add_target = Some(CaptureTarget::Input {
+                                device_id: dev.id.clone(),
+                            });
+                        }
                     }
-                }
-            });
-            ui.horizontal_wrapped(|ui| {
-                for dev in &self.core.render {
-                    if small_chip(ui, format!("+ Loopback {}", dev.short_name()), false, WARN).clicked()
-                    {
-                        add_target = Some(CaptureTarget::Loopback {
-                            device_id: dev.id.clone(),
-                        });
+                    for dev in &self.core.render {
+                        let raw = format!("+ Loopback {}", dev.short_name());
+                        let lbl = ellipsize(&raw, 11.5, Weight::Medium, 190.0).into_owned();
+                        if small_chip(ui, &lbl, false, WARN).clicked {
+                            add_target = Some(CaptureTarget::Loopback {
+                                device_id: dev.id.clone(),
+                            });
+                        }
                     }
+                });
+                if let Some(t) = add_target {
+                    self.core.add_endpoint_route(t);
                 }
-            });
-            if let Some(t) = add_target {
-                self.core.add_endpoint_route(t);
-            }
+            })
         });
     }
 
@@ -1447,257 +1941,266 @@ impl App {
         let mut do_start_svc = false;
         let mut do_uninstall_svc = false;
 
-        card(VIOLET, !snap.cables.is_empty()).inner_margin(14).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                section_label(ui, "Câbles virtuels intégrés (USB Audio 2.0)");
-                let (mode_lbl, mode_col) = match snap.run_mode {
-                    CableRunMode::Service => ("Service Windows", OK),
-                    CableRunMode::OnDemand => ("À la demande", ACCENT),
-                };
-                badge(ui, mode_lbl, mode_col);
-                if snap.driver_installed {
-                    badge(ui, "usbip-win2 OK", OK);
-                } else {
-                    badge(ui, "Pilote usbip-win2 requis", WARN);
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if small_chip(ui, "Actualiser", false, VIOLET).clicked() {
+        ui.keyed("vc_card", |ui| {
+            ui.card(|ui| {
+                let w = ui.available_width();
+                ui.wrap(|ui| {
+                    section_label(ui, "Câbles virtuels intégrés (USB Audio 2.0)");
+                    let (mode_lbl, mode_col) = match snap.run_mode {
+                        CableRunMode::Service => ("Service Windows", OK),
+                        CableRunMode::OnDemand => ("À la demande", ACCENT),
+                    };
+                    let _ = badge(ui, mode_lbl, mode_col);
+                    if snap.driver_installed {
+                        let _ = badge(ui, "usbip-win2 OK", OK);
+                    } else {
+                        let _ = badge(ui, "Pilote usbip-win2 requis", WARN);
+                    }
+                    if small_chip(ui, "Actualiser", false, VIOLET).clicked {
                         do_refresh = true;
                     }
-                    if snap.driver_installed && !snap.cables.is_empty() {
-                        if small_chip(ui, "Resynchroniser", false, ACCENT).clicked() {
-                            do_resync = true;
-                        }
+                    if snap.driver_installed
+                        && !snap.cables.is_empty()
+                        && small_chip(ui, "Resynchroniser", false, ACCENT).clicked
+                    {
+                        do_resync = true;
                     }
                 });
-            });
-
-            ui.label(
-                RichText::new("Crée des câbles audio virtuels 24 bits · 48 kHz sans pilote audio custom, via usbip-win2 et le pilote USB Audio 2.0 natif de Windows.")
-                    .size(11.0)
-                    .color(DIM),
-            );
-
-            if let Some(msg) = &snap.busy_message {
-                ui.add_space(3.0);
-                badge(ui, msg.clone(), WARN);
-            }
-            if let Some((tone, text)) = &snap.sync_status {
-                ui.add_space(2.0);
-                ui.label(RichText::new(text).size(10.5).color(tone_color(*tone)));
-            }
-            if !snap.server_error.is_empty() {
-                ui.add_space(2.0);
-                ui.add(
-                    Label::new(RichText::new(&snap.server_error).size(10.5).color(DANGER)).wrap(),
+                text(
+                    ui,
+                    "Crée des câbles audio virtuels 24 bits · 48 kHz sans pilote audio custom, via usbip-win2 et le pilote USB Audio 2.0 natif de Windows.",
+                    11.0,
+                    Weight::Regular,
+                    DIM,
                 );
-            }
 
-            if !snap.driver_installed {
-                ui.add_space(6.0);
-                Frame::new()
-                    .fill(alpha(WARN, 18))
-                    .stroke(Stroke::new(1.0_f32, alpha(WARN, 110)))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::symmetric(10, 8))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(
-                            RichText::new("Le transport usbip-win2 n'est pas encore installé sur ce PC.")
-                                .size(11.5)
-                                .color(lighten(WARN, 0.2))
-                                .strong(),
-                        );
-                        ui.add_space(4.0);
-                        ui.horizontal_wrapped(|ui| {
-                            if !snap.driver_busy {
-                                if chip(ui, "Télécharger et installer usbip-win2", true, WARN).clicked()
-                                {
-                                    do_download = true;
-                                }
-                            } else {
-                                badge(ui, "Téléchargement en cours…", WARN);
-                            }
-                            if small_chip(ui, "Vérifier", false, OK).clicked() {
-                                do_refresh = true;
-                            }
-                        });
-                        if let Some((tone, notice)) = &snap.driver_notice {
-                            ui.add_space(3.0);
-                            ui.add(
-                                Label::new(RichText::new(notice).size(10.5).color(tone_color(*tone)))
-                                    .wrap(),
-                            );
-                        }
+                if let Some(msg) = &snap.busy_message {
+                    panel_row(ui, 30.0, alpha(WARN, 18), alpha(WARN, 120), 8.0, 10.0, |ui| {
+                        let iw = ui.available_width();
+                        let _ = text_fixed(ui, iw, msg, 11.0, Weight::Medium, WARN);
                     });
-            } else if let Some((tone, notice)) = &snap.driver_notice {
-                ui.add_space(4.0);
-                ui.add(Label::new(RichText::new(notice).size(10.5).color(tone_color(*tone))).wrap());
-            }
-
-            ui.add_space(8.0);
-            let has_dfw_iso = snap
-                .cables
-                .iter()
-                .any(|c| c.name.eq_ignore_ascii_case("DFW Audio"));
-            let controls_enabled = snap.driver_installed && snap.busy_message.is_none();
-
-            if !has_dfw_iso {
-                ui.horizontal_wrapped(|ui| {
-                    ui.add_enabled_ui(controls_enabled, |ui| {
-                        if chip(
-                            ui,
-                            "+ Créer câble d'isolation « DFW Audio »",
-                            true,
-                            VIOLET,
-                        )
-                        .clicked()
-                        {
-                            create_name = Some(("DFW Audio".to_string(), true));
-                        }
-                    });
-                });
-                ui.add_space(4.0);
-            }
-
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Nouveau câble :").size(11.0).color(MUTED));
-                let edit = ui.add_enabled(
-                    controls_enabled,
-                    egui::TextEdit::singleline(&mut self.new_cable_name)
-                        .desired_width(200.0)
-                        .hint_text("ex. Jeux, Discord…"),
-                );
-                let enter_pressed = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                let clicked = ui
-                    .add_enabled_ui(controls_enabled, |ui| small_chip(ui, "+ Créer", true, VIOLET))
-                    .inner
-                    .clicked();
-                if (clicked || enter_pressed) && !self.new_cable_name.trim().is_empty() {
-                    create_name = Some((self.new_cable_name.trim().to_string(), false));
-                    self.new_cable_name.clear();
                 }
-            });
+                if let Some((tone, txt)) = &snap.sync_status {
+                    text(ui, txt, 10.5, Weight::Regular, tone_color(*tone));
+                }
+                if !snap.server_error.is_empty() {
+                    text(ui, &snap.server_error, 10.5, Weight::Regular, DANGER);
+                }
 
-            if !snap.cables.is_empty() {
-                ui.add_space(8.0);
-                for cable in &snap.cables {
-                    let render_match = self
-                        .core
-                        .render
-                        .iter()
-                        .find(|d| device_matches_cable_name(d, &cable.name))
-                        .map(|d| d.id.clone());
-                    let capture_match = self
-                        .core
-                        .capture
-                        .iter()
-                        .find(|d| device_matches_cable_name(d, &cable.name))
-                        .map(|d| d.id.clone());
-                    let is_iso_sink = render_match
+                if !snap.driver_installed {
+                    let pad = 12.0;
+                    let inner_w = (w - pad * 2.0).max(80.0);
+                    let notice_lines = snap
+                        .driver_notice
                         .as_ref()
-                        .map(|id| active_iso_id.as_deref() == Some(id.as_str()))
-                        .unwrap_or(false);
-
-                    Frame::new()
-                        .fill(alpha(VIOLET, 14))
-                        .stroke(Stroke::new(1.0_f32, alpha(VIOLET, 80)))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::symmetric(10, 6))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal_wrapped(|ui| {
-                                let (dot, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
-                                ui.painter().circle_filled(dot.center(), 3.5, VIOLET);
-                                ui.label(
-                                    RichText::new(&cable.name)
-                                        .size(12.5)
-                                        .color(TEXT)
-                                        .strong(),
-                                );
-                                badge(ui, "24b · 48 kHz", VIOLET);
-                                ui.label(
-                                    RichText::new(format!("1-{}", cable.id))
-                                        .size(10.0)
-                                        .color(DIM)
-                                        .monospace(),
-                                );
-                                if is_iso_sink {
-                                    badge(ui, "puits actif", OK);
+                        .map(|(_, n)| wrapped_lines(n, 10.5, Weight::Regular, inner_w))
+                        .unwrap_or(0);
+                    let bh = pad * 2.0 + 20.0 + 8.0 + 28.0
+                        + if notice_lines > 0 {
+                            6.0 + notice_lines as f32 * line_height(10.5)
+                        } else {
+                            0.0
+                        };
+                    panel_block(
+                        ui,
+                        bh,
+                        alpha(WARN, 18),
+                        alpha(WARN, 120),
+                        10.0,
+                        pad,
+                        |ui| {
+                            let _ = text_fixed(
+                                ui,
+                                inner_w,
+                                "Le transport usbip-win2 n'est pas encore installé sur ce PC.",
+                                11.5,
+                                Weight::Semibold,
+                                lighten(WARN, 0.2),
+                            );
+                            ui.row(|ui| {
+                                if !snap.driver_busy {
+                                    let lbl = "Télécharger et installer usbip-win2";
+                                    let lw = chip_w(lbl);
+                                    let rw = small_chip_w("Vérifier");
+                                    let lw = lw.min((inner_w - rw - 16.0).max(100.0));
+                                    let shown =
+                                        ellipsize(lbl, 12.5, Weight::Medium, (lw - 20.0).max(40.0))
+                                            .into_owned();
+                                    let cw = chip_w(&shown);
+                                    if chip(ui, &shown, true, WARN).clicked {
+                                        do_download = true;
+                                    }
+                                    push_right(ui, cw + 8.0 + rw);
+                                    if small_chip(ui, "Vérifier", false, OK).clicked {
+                                        do_refresh = true;
+                                    }
+                                } else {
+                                    let _ = badge(ui, "Téléchargement en cours…", WARN);
                                 }
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if small_chip(ui, "Supprimer", false, DANGER).clicked() {
-                                        remove_cable =
-                                            Some((cable.serial.clone(), cable.name.clone()));
-                                    }
-                                    if let Some(cid) = capture_match.clone() {
-                                        if small_chip(ui, "+ Router entrée", false, OK).clicked() {
-                                            add_input_id = Some(cid);
-                                        }
-                                    }
-                                    if let Some(rid) = render_match.clone() {
-                                        if !is_iso_sink
-                                            && !self.core.order.contains(&rid)
-                                            && small_chip(ui, "Isoler dessus", false, ACCENT)
-                                                .clicked()
-                                        {
-                                            isolate_id = Some(rid);
-                                        }
-                                    }
-                                });
                             });
-                        });
-                    ui.add_space(3.0);
-                }
-            }
-
-            if snap.driver_installed {
-                ui.add_space(6.0);
-                ui.separator();
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new("Service Windows : garde les câbles actifs dès le démarrage sans demande UAC.")
-                            .size(10.5)
-                            .color(DIM),
+                            if let Some((tone, notice)) = &snap.driver_notice {
+                                text(ui, notice, 10.5, Weight::Regular, tone_color(*tone));
+                            }
+                        },
                     );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                } else if let Some((tone, notice)) = &snap.driver_notice {
+                    text(ui, notice, 10.5, Weight::Regular, tone_color(*tone));
+                }
+
+                let has_dfw_iso = snap
+                    .cables
+                    .iter()
+                    .any(|c| c.name.eq_ignore_ascii_case("DFW Audio"));
+                let controls_enabled = snap.driver_installed && snap.busy_message.is_none();
+
+                if !has_dfw_iso && controls_enabled {
+                    let lbl = "+ Créer câble d'isolation « DFW Audio »";
+                    let shown = ellipsize(lbl, 12.5, Weight::Medium, (w - 20.0).max(120.0)).into_owned();
+                    if chip(ui, &shown, true, VIOLET).clicked {
+                        create_name = Some(("DFW Audio".to_string(), true));
+                    }
+                }
+
+                if controls_enabled {
+                    let mut create_clicked = false;
+                    ui.row(|ui| {
+                        let _ = text_fixed(ui, 92.0, "Nouveau câble :", 11.0, Weight::Regular, MUTED);
+                        let resp = TextField::new(&mut self.new_cable_name)
+                            .placeholder("ex. Jeux, Discord…")
+                            .width(200.0)
+                            .show(ui);
+                        if resp.clicked {
+                            create_clicked = true;
+                        }
+                        if small_chip(ui, "+ Créer", true, VIOLET).clicked {
+                            create_clicked = true;
+                        }
+                    });
+                    if create_clicked && !self.new_cable_name.trim().is_empty() {
+                        create_name = Some((self.new_cable_name.trim().to_string(), false));
+                        self.new_cable_name.clear();
+                    }
+                } else {
+                    let _ = text_fixed(ui, w, "Créez un câble dès que le pilote usbip-win2 est prêt.", 10.5, Weight::Regular, DIM);
+                }
+
+                if !snap.cables.is_empty() {
+                    for cable in &snap.cables {
+                        let render_match = self
+                            .core
+                            .render
+                            .iter()
+                            .find(|d| device_matches_cable_name(d, &cable.name))
+                            .map(|d| d.id.clone());
+                        let capture_match = self
+                            .core
+                            .capture
+                            .iter()
+                            .find(|d| device_matches_cable_name(d, &cable.name))
+                            .map(|d| d.id.clone());
+                        let is_iso_sink = render_match
+                            .as_ref()
+                            .map(|id| active_iso_id.as_deref() == Some(id.as_str()))
+                            .unwrap_or(false);
+
+                        ui.keyed(("cable_row", cable.serial.as_str()), |ui| {
+                            panel_block(
+                                ui,
+                                92.0,
+                                alpha(VIOLET, 16),
+                                alpha(VIOLET, 90),
+                                10.0,
+                                10.0,
+                                |ui| {
+                                    let iw = ui.available_width();
+                                    let id_str = format!("1-{}", cable.id);
+                                    let id_w = measure(&id_str, 10.0, Weight::Regular).ceil() + 2.0;
+                                    let bw1 = badge_w("24b · 48 kHz");
+                                    let iso_bw = if is_iso_sink {
+                                        badge_w("puits actif") + 8.0
+                                    } else {
+                                        0.0
+                                    };
+                                    let right_w = bw1 + 8.0 + id_w + iso_bw;
+                                    let name_w = (iw - 8.0 - 8.0 - right_w - 8.0).max(50.0);
+                                    ui.row(|ui| {
+                                        dot(ui, 8.0, VIOLET);
+                                        let _ = text_fixed(ui, name_w, &cable.name, 12.5, Weight::Semibold, TEXT);
+                                        push_right(ui, right_w);
+                                        let _ = badge(ui, "24b · 48 kHz", VIOLET);
+                                        let _ = text_fixed(ui, id_w, &id_str, 10.0, Weight::Regular, DIM);
+                                        if is_iso_sink {
+                                            let _ = badge(ui, "puits actif", OK);
+                                        }
+                                    });
+                                    ui.row(|ui| {
+                                        if small_chip(ui, "Supprimer", false, DANGER).clicked {
+                                            remove_cable =
+                                                Some((cable.serial.clone(), cable.name.clone()));
+                                        }
+                                        if let Some(cid) = &capture_match {
+                                            if small_chip(ui, "+ Router entrée", false, OK).clicked {
+                                                add_input_id = Some(cid.clone());
+                                            }
+                                        }
+                                        if let Some(rid) = &render_match {
+                                            if !is_iso_sink
+                                                && !self.core.order.contains(rid)
+                                                && small_chip(ui, "Isoler dessus", false, ACCENT).clicked
+                                            {
+                                                isolate_id = Some(rid.clone());
+                                            }
+                                        }
+                                    });
+                                },
+                            )
+                        });
+                    }
+                }
+
+                if snap.driver_installed {
+                    ui.divider();
+                    text(
+                        ui,
+                        "Service Windows : garde les câbles actifs dès le démarrage sans demande UAC.",
+                        10.5,
+                        Weight::Regular,
+                        DIM,
+                    );
+                    ui.wrap(|ui| {
                         match (snap.service_state, snap.run_mode) {
                             (ServiceState::NotInstalled, _) => {
-                                if small_chip(ui, "Installer le service", false, OK).clicked() {
+                                if small_chip(ui, "Installer le service", false, OK).clicked {
                                     do_install_svc = true;
                                 }
                             }
                             (ServiceState::Stopped, _) => {
-                                if small_chip(ui, "Désinstaller", false, DANGER).clicked() {
-                                    do_uninstall_svc = true;
-                                }
-                                if small_chip(ui, "Démarrer le service", true, OK).clicked() {
+                                if small_chip(ui, "Démarrer le service", true, OK).clicked {
                                     do_start_svc = true;
+                                }
+                                if small_chip(ui, "Désinstaller", false, DANGER).clicked {
+                                    do_uninstall_svc = true;
                                 }
                             }
                             (ServiceState::Running, CableRunMode::Service) => {
-                                if small_chip(ui, "Désinstaller le service", false, DANGER)
-                                    .clicked()
-                                {
+                                let _ = badge(ui, "Actif au démarrage", OK);
+                                if small_chip(ui, "Désinstaller le service", false, DANGER).clicked {
                                     do_uninstall_svc = true;
                                 }
-                                badge(ui, "Actif au démarrage", OK);
                             }
                             (ServiceState::Running, CableRunMode::OnDemand) => {
-                                if small_chip(ui, "Désinstaller", false, DANGER).clicked() {
+                                let _ = badge(ui, "Service actif (externe)", WARN);
+                                if small_chip(ui, "Désinstaller", false, DANGER).clicked {
                                     do_uninstall_svc = true;
                                 }
-                                badge(ui, "Service actif (externe)", WARN);
                             }
                             (ServiceState::Pending, _) => {
-                                badge(ui, "Transition…", WARN);
+                                let _ = badge(ui, "Transition…", WARN);
                             }
                         }
                     });
-                });
-            }
+                }
+            })
         });
 
         if do_download {
@@ -1720,8 +2223,7 @@ impl App {
             self.core.isolate_on_device_id(&rid, false);
         }
         if let Some(cid) = add_input_id {
-            self.core
-                .add_endpoint_route(CaptureTarget::Input { device_id: cid });
+            self.core.add_endpoint_route(CaptureTarget::Input { device_id: cid });
         }
         if do_install_svc {
             self.core.virtual_cables.install_service();
@@ -1734,6 +2236,8 @@ impl App {
         }
     }
 
+    // ------------------------------------------------------------ sortie en échec
+
     fn failed_view(&mut self, ui: &mut Ui, id: &str) {
         let Some(f) = self.core.failed.iter().find(|f| f.id == id) else {
             return;
@@ -1743,33 +2247,34 @@ impl App {
         let error = f.error.clone();
         let mut retry = false;
         let mut drop_it = false;
-        card(DANGER, true).inner_margin(18).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new(&name).size(21.0).color(TEXT).strong());
-            ui.label(RichText::new(&full).size(11.5).color(DIM));
-            ui.add_space(6.0);
-            ui.add(
-                Label::new(
-                    RichText::new(format!("Sortie indisponible :\n{error}"))
-                        .size(12.5)
-                        .color(lighten(DANGER, 0.15)),
-                )
-                .wrap(),
-            );
-            ui.label(
-                RichText::new("Les réglages sont conservés. DFW Audio Router se reconnectera automatiquement dès que le périphérique redeviendra actif.")
-                    .size(11.5)
-                    .color(MUTED),
-            );
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if chip(ui, "Réessayer", true, ACCENT).clicked() {
-                    retry = true;
-                }
-                if chip(ui, "Retirer cette sortie", false, DANGER).clicked() {
-                    drop_it = true;
-                }
-            });
+        ui.keyed(("failed_view", id), |ui| {
+            ui.card(|ui| {
+                let w = ui.available_width();
+                let _ = text_fixed(ui, w, &name, 21.0, Weight::Semibold, TEXT);
+                let _ = text_fixed(ui, w, &full, 11.5, Weight::Regular, DIM);
+                text(
+                    ui,
+                    &format!("Sortie indisponible :\n{error}"),
+                    12.5,
+                    Weight::Regular,
+                    lighten(DANGER, 0.15),
+                );
+                text(
+                    ui,
+                    "Les réglages sont conservés. DFW Audio Router se reconnectera automatiquement dès que le périphérique redeviendra actif.",
+                    11.5,
+                    Weight::Regular,
+                    MUTED,
+                );
+                ui.row(|ui| {
+                    if chip(ui, "Réessayer", true, ACCENT).clicked {
+                        retry = true;
+                    }
+                    if chip(ui, "Retirer cette sortie", false, DANGER).clicked {
+                        drop_it = true;
+                    }
+                });
+            })
         });
         if retry {
             self.core.retry_failed(id, false);
@@ -1778,88 +2283,107 @@ impl App {
         }
     }
 
+    // ------------------------------------------------------------ détail d'une sortie
+
     fn detail_view(&mut self, ui: &mut Ui, id: &str) {
         let Some(ctl) = self.core.engine.output_control(id) else {
             return;
         };
         let accent = accent_for(id);
         let full = self.core.device_full_name(id);
-        let mut remove_requested = false;
-
-        // Alias editable
         let default_name = self.core.device_name(id);
         let dev_snapshot = self.core.device_info(id).cloned();
-        let alias_buf = self
-            .alias_edits
-            .entry(id.to_string())
-            .or_insert_with(|| ctl.alias().unwrap_or_default());
+        let live_info = ctl.info();
+        let mut remove_requested = false;
 
-        ui.horizontal_wrapped(|ui| {
-            let (dot, _) = ui.allocate_exact_size(vec2(12.0, 24.0), Sense::hover());
-            ui.painter().circle_filled(dot.center(), 5.5, accent);
-            let resp = ui.add(
-                egui::TextEdit::singleline(alias_buf)
-                    .desired_width(220.0)
-                    .font(FontId::proportional(19.0))
-                    .hint_text(default_name),
-            );
-            if resp.changed() {
-                ctl.set_alias(Some(alias_buf.clone()));
-            }
-            let live_info = ctl.info();
-            if let Some(info) = &live_info {
-                badge(ui, info.mode_label.clone(), accent);
-                badge(ui, format!("Flux : {}", info.format_label), OK);
-            } else {
-                badge(ui, "démarrage…", WARN);
-            }
-            if let Some(dev) = &dev_snapshot {
-                let show_win_cur = live_info
-                    .as_ref()
-                    .map(|i| !i.mode_label.starts_with("Exclusif"))
-                    .unwrap_or(true);
-                if show_win_cur {
-                    if let Some(cur) = dev.format {
-                        badge(ui, format!("Sortie : {}", cur.quality_label()), OK);
+        // En-tête : alias éditable, badges d'état et de qualité.
+        let mut alias_buf = self
+            .alias_edits
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| ctl.alias().unwrap_or_default());
+        let mut alias_changed: Option<String> = None;
+        let live_info_hdr = ctl.info();
+        ui.keyed(("detail_header", id), |ui| {
+            ui.wrap(|ui| {
+                dot(ui, 12.0, accent);
+                let resp = TextField::new(&mut alias_buf)
+                    .placeholder(&default_name)
+                    .width(220.0)
+                    .show(ui);
+                if resp.changed {
+                    alias_changed = Some(alias_buf.clone());
+                }
+                if let Some(info) = &live_info_hdr {
+                    let _ = badge(ui, &info.mode_label, accent);
+                    let flux = format!("Flux : {}", info.format_label);
+                    let fl = ellipsize(&flux, 10.5, Weight::Semibold, 230.0).into_owned();
+                    let _ = badge(ui, &fl, OK);
+                } else {
+                    let _ = badge(ui, "démarrage…", WARN);
+                }
+                if let Some(dev) = &dev_snapshot {
+                    let show_win_cur = live_info_hdr
+                        .as_ref()
+                        .map(|i| !i.mode_label.starts_with("Exclusif"))
+                        .unwrap_or(true);
+                    if show_win_cur {
+                        if let Some(cur) = dev.format {
+                            let lbl = format!("Sortie : {}", cur.quality_label());
+                            let _ = badge(ui, &lbl, OK);
+                        }
+                    }
+                    if let (Some(cur), Some(max)) = (dev.format, dev.max_format) {
+                        if max.quality_rank() > cur.quality_rank() {
+                            let lbl = format!("Max matériel : {}", max.quality_label());
+                            let _ = badge(ui, &lbl, VIOLET);
+                        }
+                    } else if dev.format.is_none() {
+                        if let Some(max) = dev.max_format {
+                            let lbl = format!("Max matériel : {}", max.quality_label());
+                            let _ = badge(ui, &lbl, VIOLET);
+                        }
                     }
                 }
-                if let (Some(cur), Some(max)) = (dev.format, dev.max_format) {
-                    if max.quality_rank() > cur.quality_rank() {
-                        badge(ui, format!("Max matériel : {}", max.quality_label()), VIOLET);
-                    }
-                } else if dev.format.is_none() {
-                    if let Some(max) = dev.max_format {
-                        badge(ui, format!("Max matériel : {}", max.quality_label()), VIOLET);
-                    }
-                }
-            }
+            });
         });
-        ui.label(RichText::new(&full).size(11.0).color(DIM));
-        if let Some(dev) = self.core.device_info(id) {
+        if let Some(a) = alias_changed {
+            ctl.set_alias(Some(a));
+        }
+        self.alias_edits.insert(id.to_string(), alias_buf);
+
+        let _ = text_fixed(ui, ui.available_width(), &full, 11.0, Weight::Regular, DIM);
+        if let Some(dev) = dev_snapshot.as_ref() {
             if let Some(sup) = dev.supported_summary() {
-                ui.label(
-                    RichText::new(format!("Formats matériels supportés : {sup}"))
-                        .size(11.0)
-                        .color(MUTED),
+                let _ = text_fixed(
+                    ui,
+                    ui.available_width(),
+                    &format!("Formats matériels supportés : {sup}"),
+                    11.0,
+                    Weight::Regular,
+                    MUTED,
                 );
             }
         }
-        if let Some(info) = ctl.info() {
-            ui.label(
-                RichText::new(format!(
+        if let Some(info) = &live_info {
+            let _ = text_fixed(
+                ui,
+                ui.available_width(),
+                &format!(
                     "DSP {} kHz · 64 bits · {} · période {} · tampon {} · marge {}",
                     crate::audio::format::format_khz(info.sample_rate),
                     info.format_label,
                     fmt_ms(info.period_ms()),
                     fmt_ms(info.buffer_ms()),
                     fmt_ms(info.target_lag_ms),
-                ))
-                .size(11.0)
-                .color(DIM),
+                ),
+                11.0,
+                Weight::Regular,
+                DIM,
             );
         }
 
-        // Sources reçues
+        // Sources reçues.
         let app_ov = self.core.engine.has_individual_app_routes();
         let incoming: Vec<String> = self
             .core
@@ -1869,83 +2393,80 @@ impl App {
             .filter(|r| r.routes_to(id))
             .map(|r| r.label(app_ov))
             .collect();
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Sources reçues :").size(11.0).color(DIM));
+        ui.wrap(|ui| {
+            let _ = text_fixed(ui, 96.0, "Sources reçues :", 11.0, Weight::Regular, DIM);
             if incoming.is_empty() {
-                ui.label(RichText::new("aucune route assignée").size(11.0).color(WARN));
+                let _ = text_fixed(ui, 210.0, "aucune route assignée", 11.0, Weight::Regular, WARN);
             } else {
-                for name in incoming {
-                    badge(ui, name, OK);
+                for name in &incoming {
+                    let shown = ellipsize(name, 10.5, Weight::Semibold, 170.0).into_owned();
+                    let _ = badge(ui, &shown, OK);
                 }
             }
         });
 
-        ui.add_space(3.0);
-        ui.horizontal_wrapped(|ui| {
+        // Traitements rapides.
+        ui.wrap(|ui| {
             let mute = ctl.mute();
-            if small_chip(ui, if mute { "Muet : oui" } else { "Muet" }, mute, WARN).clicked() {
+            if small_chip(ui, if mute { "Muet : oui" } else { "Muet" }, mute, WARN).clicked {
                 ctl.set_mute(!mute);
             }
             let mono = ctl.mono();
-            if small_chip(ui, if mono { "Mono : oui" } else { "Mono" }, mono, ACCENT)
-                .on_hover_text("Somme G+D (recommandé pour un caisson de basses mono).")
-                .clicked()
-            {
+            let r = small_chip(ui, if mono { "Mono : oui" } else { "Mono" }, mono, ACCENT);
+            ui.tooltip(&r, "Somme G+D (recommandé pour un caisson de basses mono).");
+            if r.clicked {
                 ctl.set_mono(!mono);
             }
             let invert = ctl.invert();
-            if small_chip(ui, "Phase 180°", invert, VIOLET).clicked() {
+            if small_chip(ui, "Phase 180°", invert, VIOLET).clicked {
                 ctl.set_invert(!invert);
             }
             let lim = ctl.limiter();
-            if small_chip(ui, if lim { "Limiteur : oui" } else { "Limiteur" }, lim, OK)
-                .on_hover_text("Limiteur doux anti-écrêtage au-dessus de −1 dBFS.")
-                .clicked()
-            {
+            let r = small_chip(
+                ui,
+                if lim { "Limiteur : oui" } else { "Limiteur" },
+                lim,
+                OK,
+            );
+            ui.tooltip(&r, "Limiteur doux anti-écrêtage au-dessus de −1 dBFS.");
+            if r.clicked {
                 ctl.set_limiter(!lim);
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if small_chip(ui, "Retirer cette sortie", false, DANGER).clicked() {
-                    remove_requested = true;
-                }
-            });
+            if small_chip(ui, "Retirer cette sortie", false, DANGER).clicked {
+                remove_requested = true;
+            }
         });
 
-        ui.add_space(10.0);
-
-        // Volume & balance
-        card(accent, false).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            section_label(ui, "Volume & balance");
-            let gain = ctl.gain();
-            let muted = ctl.mute();
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(if muted { "−∞ dB".to_string() } else { fmt_gain(gain) })
-                        .size(22.0)
-                        .color(if muted { DIM } else { TEXT })
-                        .strong(),
-                );
-                ui.label(
-                    RichText::new(format!("{:.0} % · courbe perceptive", gain * 100.0))
-                        .size(11.0)
-                        .color(MUTED),
-                );
-            });
-            let w = ui.available_width();
-            let mut g = gain;
-            slider(ui, &mut g, SliderSpec::linear(0.0, MAX_GAIN, 1.0), accent, w, 26.0);
-            if (g - gain).abs() > 1e-6 {
-                ctl.set_gain(g);
-            }
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Balance G / D").size(11.5).color(MUTED));
-                let mut bal = ctl.balance();
-                let bw = (ui.available_width() - 90.0).max(80.0);
-                slider(ui, &mut bal, SliderSpec::linear(-1.0, 1.0, 0.0), accent, bw, 22.0);
-                if (bal - ctl.balance()).abs() > 1e-4 {
-                    ctl.set_balance(bal);
+        // Volume & balance.
+        ui.keyed(("vol_card", id), |ui| {
+            ui.card(|ui| {
+                section_label(ui, "Volume & balance");
+                let gain = ctl.gain();
+                let muted = ctl.mute();
+                let big = if muted {
+                    "−∞ dB".to_string()
+                } else {
+                    fmt_gain(gain)
+                };
+                let pct = format!("{:.0} % · courbe perceptive", gain * 100.0);
+                ui.row(|ui| {
+                    let _ = text_fixed(
+                        ui,
+                        100.0,
+                        &big,
+                        22.0,
+                        Weight::Semibold,
+                        if muted { DIM } else { TEXT },
+                    );
+                    let _ = text_fixed(ui, 220.0, &pct, 11.0, Weight::Regular, MUTED);
+                });
+                let w = ui.available_width();
+                let mut g = gain;
+                let _ = Slider::new(&mut g, 0.0..=MAX_GAIN).width(w).show(ui);
+                if (g - gain).abs() > 1e-6 {
+                    ctl.set_gain(g);
                 }
+                let bal = ctl.balance();
                 let blbl = if bal.abs() < 0.02 {
                     "Centre".to_string()
                 } else if bal < 0.0 {
@@ -1953,173 +2474,279 @@ impl App {
                 } else {
                     format!("D {:.0}%", bal * 100.0)
                 };
-                ui.label(RichText::new(blbl).size(11.0).color(MUTED).monospace());
-            });
-            peak_meter(ui, ctl.peak(), accent, 14.0);
+                ui.row(|ui| {
+                    let _ = text_fixed(ui, 92.0, "Balance G / D", 11.5, Weight::Regular, MUTED);
+                    let bw = (w - 92.0 - 8.0 - 74.0 - 8.0).max(80.0);
+                    let mut b = bal;
+                    let _ = Slider::new(&mut b, -1.0..=1.0).width(bw).show(ui);
+                    if (b - bal).abs() > 1e-4 {
+                        ctl.set_balance(b);
+                    }
+                    let _ = text_right(ui, 74.0, &blbl, 11.0, Weight::Medium, MUTED);
+                });
+                peak_meter(ui, ctl.peak(), accent, 14.0);
+            })
         });
 
-        ui.add_space(10.0);
-
-        // EQ 5 bandes & filtres crossover 20 Hz - 20 kHz
-        card(accent, false).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                section_label(ui, "EQ 5 bandes & filtres crossover");
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if small_chip(ui, "Réinitialiser", false, MUTED).clicked() {
+        // EQ 5 bandes & filtres crossover.
+        ui.keyed(("eq_card", id), |ui| {
+            ui.card(|ui| {
+                let w = ui.available_width();
+                let cw = small_chip_w("Réinitialiser");
+                ui.row(|ui| {
+                    let _ = text_fixed(
+                        ui,
+                        (w - cw - 8.0).max(80.0),
+                        &"EQ 5 bandes & filtres crossover".to_uppercase(),
+                        10.5,
+                        Weight::Semibold,
+                        DIM,
+                    );
+                    push_right(ui, cw);
+                    if small_chip(ui, "Réinitialiser", false, MUTED).clicked {
                         ctl.reset_processing();
                     }
                 });
-            });
 
-            ui.horizontal_wrapped(|ui| {
-                let eq_on = ctl.eq_enabled();
-                if switch(ui, eq_on, accent).clicked() {
-                    ctl.set_eq_enabled(!eq_on);
-                }
-                ui.label(RichText::new("EQ").size(12.0).color(TEXT).strong());
-                for preset in EqPreset::ALL {
-                    if small_chip(ui, preset.label(), false, accent).clicked() {
-                        let mut bands = ctl.bands();
-                        for (i, g) in preset.gains().into_iter().enumerate() {
-                            bands[i].gain_db = g;
+                ui.wrap(|ui| {
+                    let eq_on = ctl.eq_enabled();
+                    if let Some(v) = compact_toggle(ui, eq_on) {
+                        ctl.set_eq_enabled(v);
+                    }
+                    let _ = text_fixed(ui, 26.0, "EQ", 12.0, Weight::Semibold, TEXT);
+                    for preset in EqPreset::ALL {
+                        if small_chip(ui, preset.label(), false, accent).clicked {
+                            let mut bands = ctl.bands();
+                            for (i, g) in preset.gains().into_iter().enumerate() {
+                                bands[i].gain_db = g;
+                            }
+                            ctl.set_bands(bands);
+                            ctl.set_eq_enabled(true);
                         }
+                    }
+                });
+
+                let _ = eq_graph(ui, &ctl.chain_params(), accent, 196.0);
+
+                if !ctl.eq_enabled() {
+                    text(
+                        ui,
+                        "EQ désactivé : activez-le ci-dessus pour régler les 5 bandes (fréquence et gain de chaque bande).",
+                        11.5,
+                        Weight::Regular,
+                        DIM,
+                    );
+                } else {
+                    let band_names = [
+                        "B1 · Low shelf",
+                        "B2 · Bas-méd.",
+                        "B3 · Médium",
+                        "B4 · Haut-méd.",
+                        "B5 · High shelf",
+                    ];
+                    let w = ui.available_width();
+                    let label_w = 100.0;
+                    let freq_w = 108.0;
+                    let fval_w = 62.0;
+                    let gval_w = 58.0;
+                    let gain_w = (w - label_w - freq_w - fval_w - gval_w - 32.0).max(70.0);
+                    let mut bands = ctl.bands();
+                    let mut changed = false;
+                    for i in 0..EQ_BANDS {
+                        ui.keyed(("eq_band", i), |ui| {
+                            ui.row(|ui| {
+                                let _ = text_fixed(ui, label_w, band_names[i], 11.5, Weight::Regular, TEXT);
+                                let mut f = bands[i].freq_hz;
+                                let _ = slider_log(ui, &mut f, EQ_MIN_HZ, EQ_MAX_HZ, freq_w);
+                                if (f - bands[i].freq_hz).abs() > 0.5 {
+                                    bands[i].freq_hz = f;
+                                    changed = true;
+                                }
+                                let _ = text_fixed(
+                                    ui,
+                                    fval_w,
+                                    &fmt_hz(bands[i].freq_hz),
+                                    10.5,
+                                    Weight::Regular,
+                                    DIM,
+                                );
+                                let mut g = bands[i].gain_db;
+                                let _ = Slider::new(&mut g, -12.0..=12.0).width(gain_w).show(ui);
+                                if (g - bands[i].gain_db).abs() > 1e-4 {
+                                    bands[i].gain_db = g;
+                                    changed = true;
+                                }
+                                let gcol = if g.abs() > 0.05 { TEXT } else { DIM };
+                                let _ = text_right(ui, gval_w, &fmt_db(bands[i].gain_db), 11.0, Weight::Medium, gcol);
+                            });
+                        });
+                    }
+                    if changed {
                         ctl.set_bands(bands);
-                        ctl.set_eq_enabled(true);
                     }
                 }
-            });
 
-            eq_graph(ui, &ctl.chain_params(), accent, 196.0);
+                ui.divider();
 
-            let eq_on = ctl.eq_enabled();
-            let band_names = ["B1 · Low shelf", "B2 · Bas-méd.", "B3 · Médium", "B4 · Haut-méd.", "B5 · High shelf"];
-            ui.add_enabled_ui(eq_on, |ui| {
-                let mut bands = ctl.bands();
-                let mut changed = false;
-                for i in 0..EQ_BANDS {
-                    ui.horizontal(|ui| {
-                        let avail = ui.available_width();
-                        let label_w = 104.0;
-                        let freq_w = (avail * 0.24).clamp(72.0, 130.0);
-                        let gain_w = (avail - label_w - freq_w - 135.0).max(80.0);
-                        ui.allocate_ui_with_layout(
-                            vec2(label_w, 22.0),
-                            Layout::left_to_right(Align::Center),
-                            |ui| {
-                                ui.label(RichText::new(band_names[i]).size(11.5).color(TEXT));
-                            },
+                // Passe-haut.
+                let w = ui.available_width();
+                let hpf_on = ctl.hpf_enabled();
+                let hpf_slope = ctl.hpf_slope();
+                let hpf_slope_lbl = hpf_slope.label();
+                let slope_w = small_chip_w(hpf_slope_lbl);
+                let val_w = 64.0;
+                let filter_sw = (w - 78.0 - 46.0 - slope_w - val_w - 32.0).max(80.0);
+                ui.keyed("hpf_row", |ui| {
+                    ui.row(|ui| {
+                        let _ = text_fixed(
+                            ui,
+                            78.0,
+                            "Passe-haut",
+                            12.0,
+                            Weight::Semibold,
+                            if hpf_on { TEXT } else { MUTED },
                         );
-                        let mut f = bands[i].freq_hz;
-                        let f_default = crate::filter::DEFAULT_BAND_FREQS[i];
-                        slider(ui, &mut f, SliderSpec::log(EQ_MIN_HZ, EQ_MAX_HZ, f_default), MUTED, freq_w, 20.0);
-                        if (f - bands[i].freq_hz).abs() > 0.5 {
-                            bands[i].freq_hz = f;
-                            changed = true;
+                        if let Some(v) = compact_toggle(ui, hpf_on) {
+                            ctl.set_hpf_enabled(v);
                         }
-                        ui.label(RichText::new(fmt_hz(bands[i].freq_hz)).size(10.5).color(DIM).monospace());
-
-                        let mut g = bands[i].gain_db;
-                        slider(ui, &mut g, SliderSpec::linear(-12.0, 12.0, 0.0), accent, gain_w, 22.0);
-                        if (g - bands[i].gain_db).abs() > 1e-4 {
-                            bands[i].gain_db = g;
-                            changed = true;
+                        if small_chip(ui, hpf_slope_lbl, hpf_on && hpf_slope == FilterSlope::Db24, WARN).clicked {
+                            ctl.set_hpf_slope(if hpf_slope == FilterSlope::Db12 {
+                                FilterSlope::Db24
+                            } else {
+                                FilterSlope::Db12
+                            });
                         }
-                        ui.label(RichText::new(fmt_db(bands[i].gain_db)).size(11.0).color(if g.abs() > 0.05 { TEXT } else { DIM }).monospace());
+                        let cur = ctl.hpf_hz();
+                        let mut hz = cur;
+                        if hpf_on {
+                            let _ = slider_log(ui, &mut hz, HPF_MIN_HZ, HPF_MAX_HZ, filter_sw);
+                            if (hz - cur).abs() > 1e-3 {
+                                ctl.set_hpf_hz(hz);
+                            }
+                        } else {
+                            let _ = ui.allocate(vec2(filter_sw, 28.0));
+                        }
+                        let shown = ctl.hpf_hz();
+                        let _ = text_right(
+                            ui,
+                            val_w,
+                            &fmt_hz(shown),
+                            11.5,
+                            Weight::Medium,
+                            if hpf_on { lighten(WARN, 0.2) } else { DIM },
+                        );
                     });
-                }
-                if changed {
-                    ctl.set_bands(bands);
-                }
-            });
-
-            ui.separator();
-
-            let avail = ui.available_width();
-            let slider_w = (avail - 330.0).max(90.0);
-
-            // Passe-haut
-            ui.horizontal(|ui| {
-                let on = ctl.hpf_enabled();
-                if switch(ui, on, WARN).clicked() {
-                    ctl.set_hpf_enabled(!on);
-                }
-                ui.label(RichText::new("Passe-haut").size(12.0).color(if on { TEXT } else { MUTED }).strong());
-                let slope = ctl.hpf_slope();
-                if small_chip(ui, slope.label(), on && slope == FilterSlope::Db24, WARN).clicked() {
-                    ctl.set_hpf_slope(if slope == FilterSlope::Db12 {
-                        FilterSlope::Db24
-                    } else {
-                        FilterSlope::Db12
-                    });
-                }
-                let mut hz = ctl.hpf_hz();
-                ui.add_enabled_ui(on, |ui| {
-                    slider(ui, &mut hz, SliderSpec::log(HPF_MIN_HZ, HPF_MAX_HZ, 80.0), WARN, slider_w, 24.0);
                 });
-                if (hz - ctl.hpf_hz()).abs() > 1e-3 {
-                    ctl.set_hpf_hz(hz);
-                }
-                ui.label(RichText::new(fmt_hz(ctl.hpf_hz())).size(11.5).color(if on { lighten(WARN, 0.2) } else { DIM }).monospace());
-            });
 
-            // Passe-bas (20 Hz -> 20 kHz, idéal pour caisson !)
-            ui.horizontal(|ui| {
-                let on = ctl.lpf_enabled();
-                if switch(ui, on, VIOLET).clicked() {
-                    ctl.set_lpf_enabled(!on);
-                }
-                ui.label(RichText::new("Passe-bas ").size(12.0).color(if on { TEXT } else { MUTED }).strong());
-                let slope = ctl.lpf_slope();
-                if small_chip(ui, slope.label(), on && slope == FilterSlope::Db24, VIOLET).clicked() {
-                    ctl.set_lpf_slope(if slope == FilterSlope::Db12 {
-                        FilterSlope::Db24
-                    } else {
-                        FilterSlope::Db12
+                // Passe-bas (ideal pour un caisson de basses).
+                let lpf_on = ctl.lpf_enabled();
+                let lpf_slope = ctl.lpf_slope();
+                let lpf_slope_lbl = lpf_slope.label();
+                let slope_w = small_chip_w(lpf_slope_lbl);
+                let filter_sw = (w - 78.0 - 46.0 - slope_w - val_w - 32.0).max(80.0);
+                ui.keyed("lpf_row", |ui| {
+                    ui.row(|ui| {
+                        let _ = text_fixed(
+                            ui,
+                            78.0,
+                            "Passe-bas",
+                            12.0,
+                            Weight::Semibold,
+                            if lpf_on { TEXT } else { MUTED },
+                        );
+                        if let Some(v) = compact_toggle(ui, lpf_on) {
+                            ctl.set_lpf_enabled(v);
+                        }
+                        if small_chip(ui, lpf_slope_lbl, lpf_on && lpf_slope == FilterSlope::Db24, VIOLET).clicked {
+                            ctl.set_lpf_slope(if lpf_slope == FilterSlope::Db12 {
+                                FilterSlope::Db24
+                            } else {
+                                FilterSlope::Db12
+                            });
+                        }
+                        let cur = ctl.lpf_hz();
+                        let mut hz = cur;
+                        if lpf_on {
+                            let _ = slider_log(ui, &mut hz, LPF_MIN_HZ, LPF_MAX_HZ, filter_sw);
+                            if (hz - cur).abs() > 1e-3 {
+                                ctl.set_lpf_hz(hz);
+                            }
+                        } else {
+                            let _ = ui.allocate(vec2(filter_sw, 28.0));
+                        }
+                        let shown = ctl.lpf_hz();
+                        let _ = text_right(
+                            ui,
+                            val_w,
+                            &fmt_hz(shown),
+                            11.5,
+                            Weight::Medium,
+                            if lpf_on { lighten(VIOLET, 0.25) } else { DIM },
+                        );
                     });
-                }
-                let mut hz = ctl.lpf_hz();
-                ui.add_enabled_ui(on, |ui| {
-                    slider(ui, &mut hz, SliderSpec::log(LPF_MIN_HZ, LPF_MAX_HZ, 80.0), VIOLET, slider_w, 24.0);
                 });
-                if (hz - ctl.lpf_hz()).abs() > 1e-3 {
-                    ctl.set_lpf_hz(hz);
-                }
-                ui.label(RichText::new(fmt_hz(ctl.lpf_hz())).size(11.5).color(if on { lighten(VIOLET, 0.25) } else { DIM }).monospace());
-            });
 
-            // Décalage
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Décalage temporel (0–200 ms)").size(12.0).color(MUTED).strong());
-                let mut ms = ctl.delay_ms();
-                let dw = (ui.available_width() - 90.0).max(80.0);
-                slider(ui, &mut ms, SliderSpec::linear(0.0, crate::audio::output::MAX_DELAY_MS, 0.0), accent, dw, 24.0);
-                if (ms - ctl.delay_ms()).abs() > 1e-3 {
-                    ctl.set_delay_ms(ms);
-                }
-                ui.label(RichText::new(fmt_ms(ctl.delay_ms())).size(11.5).color(if ms > 0.05 { TEXT } else { DIM }).monospace());
-            });
+                // Décalage temporel.
+                let delay_w = (w - 152.0 - 64.0 - 16.0).max(80.0);
+                ui.keyed("delay_row", |ui| {
+                    ui.row(|ui| {
+                        let _ = text_fixed(
+                            ui,
+                            152.0,
+                            "Décalage temporel (0–200 ms)",
+                            12.0,
+                            Weight::Semibold,
+                            MUTED,
+                        );
+                        let cur = ctl.delay_ms();
+                        let mut ms = cur;
+                        let _ = Slider::new(&mut ms, 0.0..=crate::audio::output::MAX_DELAY_MS)
+                            .width(delay_w)
+                            .show(ui);
+                        if (ms - cur).abs() > 1e-3 {
+                            ctl.set_delay_ms(ms);
+                        }
+                        let shown = ctl.delay_ms();
+                        let _ = text_right(
+                            ui,
+                            64.0,
+                            &fmt_ms(shown),
+                            11.5,
+                            Weight::Medium,
+                            if ms > 0.05 { TEXT } else { DIM },
+                        );
+                    });
+                });
+            })
         });
 
-        ui.add_space(10.0);
-
-        // Générateur de signal de test
-        card(OK, false).inner_margin(12).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                section_label(ui, "Test & calibration");
-                let cur = ctl.test_signal();
-                for sig in TestSignal::ALL {
-                    if small_chip(ui, sig.label(), cur == sig, if sig == TestSignal::Off { MUTED } else { OK }).clicked() {
-                        ctl.set_test_signal(sig);
+        // Générateur de signal de test.
+        ui.keyed(("test_card", id), |ui| {
+            ui.card(|ui| {
+                ui.wrap(|ui| {
+                    section_label(ui, "Test & calibration");
+                    let cur = ctl.test_signal();
+                    for sig in TestSignal::ALL {
+                        if small_chip(
+                            ui,
+                            sig.label(),
+                            cur == sig,
+                            if sig == TestSignal::Off { MUTED } else { OK },
+                        )
+                        .clicked
+                        {
+                            ctl.set_test_signal(sig);
+                        }
                     }
-                }
-            });
-            ui.label(
-                RichText::new("Envoie le signal de test uniquement sur cette sortie (remplace temporairement le flux entrant) pour régler crossover, délai et polarité.")
-                    .size(10.5)
-                    .color(DIM),
-            );
+                });
+                text(
+                    ui,
+                    "Envoie le signal de test uniquement sur cette sortie (remplace temporairement le flux entrant) pour régler crossover, délai et polarité.",
+                    10.5,
+                    Weight::Regular,
+                    DIM,
+                );
+            })
         });
 
         if remove_requested {
@@ -2127,216 +2754,413 @@ impl App {
         }
     }
 
-    // ------------------------------------------------------------ fenêtre diagnostic
+    // ------------------------------------------------------------ diagnostic & à propos
 
-    fn diagnostics_window(&mut self, ctx: &egui::Context) {
-        if !self.show_diagnostics {
-            return;
-        }
-        let mut open = self.show_diagnostics;
-        egui::Window::new("Diagnostic & À propos")
-            .open(&mut open)
-            .default_width(600.0)
-            .resizable(true)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!("DFW Audio Router v{}", env!("CARGO_PKG_VERSION")))
-                            .size(15.0)
-                            .strong(),
-                    );
-                    if small_chip(ui, "Vérifier les mises à jour", false, ACCENT).clicked() {
-                        self.start_update_check();
+    fn diagnostics_view(&mut self, ui: &mut Ui) {
+        view_header(
+            ui,
+            "Diagnostic & À propos",
+            "Journal récent, mise à jour et informations techniques de DFW Audio Router.",
+        );
+        ui.keyed("diag_card", |ui| {
+            ui.card(|ui| {
+                let w = ui.available_width();
+                let ver = format!("DFW Audio Router v{}", env!("CARGO_PKG_VERSION"));
+                let mut check = false;
+                let mut open_releases = false;
+                ui.wrap(|ui| {
+                    let _ = text_fixed(ui, 208.0, &ver, 15.0, Weight::Semibold, TEXT);
+                    if small_chip(ui, "Vérifier les mises à jour", false, ACCENT).clicked {
+                        check = true;
                     }
-                    if small_chip(ui, "Ouvrir GitHub Releases", false, MUTED).clicked() {
-                        updater::open_url(updater::RELEASES_PAGE);
+                    if small_chip(ui, "Ouvrir GitHub Releases", false, MUTED).clicked {
+                        open_releases = true;
                     }
                 });
+                if check {
+                    self.start_update_check();
+                }
+                if open_releases {
+                    updater::open_url(updater::RELEASES_PAGE);
+                }
+
                 match &self.update_state {
                     UpdateCheckState::Idle => {}
                     UpdateCheckState::Checking => {
-                        ui.label(RichText::new("Vérification en cours…").size(11.5).color(MUTED));
+                        let _ = text_fixed(ui, w, "Vérification en cours…", 11.5, Weight::Regular, MUTED);
                     }
                     UpdateCheckState::Done(Ok(UpdateStatus::UpToDate { current })) => {
-                        ui.label(RichText::new(format!("À jour (v{current}).")).size(11.5).color(OK));
+                        let _ = text_fixed(
+                            ui,
+                            w,
+                            &format!("À jour (v{current})."),
+                            11.5,
+                            Weight::Regular,
+                            OK,
+                        );
                     }
                     UpdateCheckState::Done(Ok(UpdateStatus::Available { latest, url })) => {
-                        let url_c = url.clone();
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(format!("Nouvelle version disponible : {latest}")).size(11.5).color(WARN));
-                            if small_chip(ui, "Télécharger", true, WARN).clicked() {
-                                updater::open_url(&url_c);
+                        let label = format!("Nouvelle version disponible : {latest}");
+                        let cw = small_chip_w("Télécharger");
+                        let mut go = false;
+                        ui.row(|ui| {
+                            let _ = text_fixed(
+                                ui,
+                                (w - cw - 8.0).max(80.0),
+                                &label,
+                                11.5,
+                                Weight::Medium,
+                                WARN,
+                            );
+                            push_right(ui, cw);
+                            if small_chip(ui, "Télécharger", true, WARN).clicked {
+                                go = true;
                             }
                         });
+                        if go {
+                            updater::open_url(url);
+                        }
                     }
                     UpdateCheckState::Done(Err(e)) => {
-                        ui.label(RichText::new(format!("Vérification impossible : {e}")).size(11.0).color(DANGER));
+                        let _ = text_fixed(
+                            ui,
+                            w,
+                            &format!("Vérification impossible : {e}"),
+                            11.0,
+                            Weight::Regular,
+                            DANGER,
+                        );
                     }
                 }
+
                 if let Some(p) = logger::path() {
-                    ui.label(RichText::new(format!("Fichier log : {}", p.display())).size(10.5).color(DIM));
+                    let line = format!("Fichier log : {}", p.display());
+                    let _ = text_fixed(ui, w, &line, 10.5, Weight::Regular, DIM);
                 }
-                ui.separator();
-                ui.horizontal(|ui| {
-                    section_label(ui, "Journal récent");
-                    if small_chip(ui, "Copier", false, MUTED).clicked() {
-                        ctx.copy_text(logger::export_text());
+                ui.divider();
+
+                let cw = small_chip_w("Copier");
+                let mut copy = false;
+                ui.row(|ui| {
+                    let _ = text_fixed(
+                        ui,
+                        (w - cw - 8.0).max(80.0),
+                        &"Journal récent".to_uppercase(),
+                        10.5,
+                        Weight::Semibold,
+                        DIM,
+                    );
+                    push_right(ui, cw);
+                    if small_chip(ui, "Copier", false, MUTED).clicked {
+                        copy = true;
                     }
                 });
-                ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                if copy {
+                    ui.copy_text(logger::export_text());
+                }
+                ui.scroll(260.0, false, |ui| {
+                    let sw = ui.available_width();
                     for line in logger::entries().iter().rev() {
-                        ui.label(RichText::new(line).size(10.5).monospace().color(MUTED));
+                        let _ = text_fixed(ui, sw, line, 10.5, Weight::Regular, MUTED);
                     }
                 });
-            });
-        self.show_diagnostics = open;
-    }
-
-    // ------------------------------------------------------------ toast
-
-    fn toast_ui(&mut self, ctx: &egui::Context) {
-        let Some(t) = &self.core.toast else {
-            return;
-        };
-        if t.at.elapsed() > Duration::from_secs(7) {
-            self.core.toast = None;
-            return;
-        }
-        let color = match t.kind {
-            ToastKind::Info => ACCENT,
-            ToastKind::Error => DANGER,
-        };
-        let text = t.text.clone();
-        egui::Area::new(egui::Id::new("dfw_toast"))
-            .anchor(Align2::RIGHT_BOTTOM, vec2(-18.0, -16.0))
-            .order(egui::Order::Foreground)
-            .interactable(false)
-            .show(ctx, |ui| {
-                Frame::new()
-                    .fill(Color32::from_rgb(0x17, 0x1E, 0x29))
-                    .stroke(Stroke::new(1.0_f32, alpha(color, 190)))
-                    .corner_radius(CornerRadius::same(12))
-                    .inner_margin(Margin::symmetric(14, 10))
-                    .show(ui, |ui| {
-                        ui.set_max_width(480.0);
-                        ui.horizontal(|ui| {
-                            let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
-                            ui.painter().circle_filled(dot.center(), 4.0, color);
-                            ui.add(Label::new(RichText::new(&text).size(12.0).color(TEXT)).wrap());
-                        });
-                    });
-            });
+            })
+        });
     }
 }
 
-impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.handle_window_state(ctx);
+impl Host {
+    fn tick(&mut self, events: &ActiveEventLoop) {
         if self.quit_requested {
+            self.shutdown_core();
+            events.exit();
             return;
+        }
+
+        // Actions venues de l'icône de notification / raccourci global.
+        let mut actions = Vec::new();
+        if let Some(tray) = &self.core.tray {
+            while let Some(a) = tray.try_recv() {
+                actions.push(a);
+            }
+        }
+        let mut shown_now = false;
+        for action in actions {
+            match action {
+                TrayAction::Show => {
+                    shown_now = true;
+                    self.hidden = false;
+                    crate::tray::show_in_taskbar(self.main_hwnd);
+                    if let Some((window, _)) = &self.window {
+                        window.set_minimized(false);
+                        window.focus_window();
+                        window.request_redraw();
+                    }
+                }
+                TrayAction::ToggleMasterMute => {
+                    self.core.master.toggle_mute();
+                }
+                TrayAction::ToggleIsolation => {
+                    self.core.toggle_isolation(false);
+                }
+                TrayAction::SelectProfile(name) => {
+                    self.core.apply_profile_by_name(&name, false);
+                    self.smooth_peaks.clear();
+                    self.alias_edits.clear();
+                }
+                TrayAction::Quit => {
+                    self.quit_requested = true;
+                }
+            }
+        }
+        if self.quit_requested {
+            self.shutdown_core();
+            events.exit();
+            return;
+        }
+
+        // Résultat de la vérification de mise à jour.
+        if let Some(rx) = &self.update_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.update_state = UpdateCheckState::Done(res);
+                self.update_rx = None;
+            }
+        }
+
+        if !self.hidden {
+            if let Some((window, _)) = self.window.as_ref() {
+                let (size, pos) = window_logical_geometry(window);
+                if size.is_some() {
+                    self.core.window_size = size;
+                }
+                if pos.is_some() {
+                    self.core.window_pos = pos;
+                }
+            }
         }
         self.core.poll_background_events(false, self.hidden);
         if self.hidden {
             self.core.drain_apps();
             self.core.autosave_settings();
-            if self.core.pending_restore.is_some() {
-                ctx.request_repaint_after(Duration::from_millis(200));
-            } else {
-                if let Some(wait) = self.core.next_failed_retry_wait() {
-                    ctx.request_repaint_after(wait);
-                }
-                if self.core.engine.has_individual_app_routes() {
-                    if !self.core.apps_refreshing
-                        && self.core.apps_last_poll.elapsed() >= Duration::from_millis(2500)
-                    {
-                        self.core.request_apps();
-                    }
-                    ctx.request_repaint_after(Duration::from_millis(2500));
-                }
+            if self.core.pending_restore.is_none()
+                && self.core.engine.has_individual_app_routes()
+                && !self.core.apps_refreshing
+                && self.core.apps_last_poll.elapsed() >= Duration::from_millis(2500)
+            {
+                self.core.request_apps();
             }
+        } else {
+            self.core.drain_apps();
+            if !self.core.apps_refreshing
+                && self.core.apps_last_poll.elapsed() >= APPS_POLL_INTERVAL
+            {
+                self.core.request_apps();
+            }
+            self.core.autosave_settings();
+        }
+        if !self.hidden {
+            if let Some((window, _)) = &self.window {
+                window.request_redraw();
+            }
+        }
+
+        if self.main_hwnd == 0 {
+            let found = crate::tray::find_main_window();
+            if found != 0 {
+                self.main_hwnd = found;
+                crate::tray::set_main_window(found);
+                self.core.virtual_cables.set_main_window(found);
+            }
+        }
+
+        // Réduction / restauration par la barre des tâches.
+        let minimized = self
+            .window
+            .as_ref()
+            .and_then(|(window, _)| window.is_minimized());
+        if self.hidden && minimized == Some(false) {
+            self.hidden = false;
+            crate::tray::show_in_taskbar(self.main_hwnd);
+        } else if !self.hidden && minimized == Some(true) && !shown_now {
+            self.hidden = true;
+            crate::tray::hide_from_taskbar(self.main_hwnd);
+            self.core.save_if_dirty();
+        }
+    }
+
+    fn about_to_wait_impl(&mut self, events: &ActiveEventLoop) {
+        if self.quit_requested {
+            self.shutdown_core();
+            events.exit();
             return;
         }
-        self.poll_foreground_events();
-        self.top_bar(ctx);
-        self.sidebar(ctx);
-        self.main_area(ctx);
-        self.diagnostics_window(ctx);
-        self.toast_ui(ctx);
-        self.core.autosave_settings();
-        ctx.request_repaint_after(Duration::from_millis(40));
-    }
-
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        // Ne jamais rappeler `current_settings()` après `engine.shutdown()`,
-        // sinon `outputs` serait vide et écraserait `settings.json`.
-        self.core.shutdown();
-    }
-}
-
-fn make_icon() -> egui::IconData {
-    egui::IconData {
-        rgba: crate::icon::rgba(),
-        width: crate::icon::SIZE,
-        height: crate::icon::SIZE,
-    }
-}
-
-fn build_native_options(window_size: Option<[f32; 2]>, window_pos: Option<[f32; 2]>) -> eframe::NativeOptions {
-    let size = window_size.unwrap_or([1200.0, 720.0]);
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size(size)
-        .with_min_inner_size([860.0, 560.0])
-        .with_title("DFW Audio Router")
-        .with_app_id("dfw-audio-router")
-        .with_icon(make_icon());
-    if let Some(pos) = window_pos {
-        viewport = viewport.with_position(pos);
-    }
-    eframe::NativeOptions {
-        viewport,
-        centered: window_pos.is_none(),
-        ..Default::default()
+        let interval = if self.hidden {
+            Duration::from_millis(200)
+        } else {
+            Duration::from_millis(40)
+        };
+        let now = Instant::now();
+        if now >= self.last_tick + interval {
+            self.tick(events);
+            self.last_tick = Instant::now();
+        }
+        let next_tick = self.last_tick + interval;
+        if self.animating && !self.hidden {
+            let next_frame = self.last_frame + FRAME;
+            let wake = next_tick.min(next_frame);
+            if Instant::now() >= wake {
+                if let Some((window, _)) = &self.window {
+                    window.request_redraw();
+                }
+                events.set_control_flow(ControlFlow::WaitUntil(next_tick));
+            } else {
+                events.set_control_flow(ControlFlow::WaitUntil(wake));
+            }
+        } else {
+            events.set_control_flow(ControlFlow::WaitUntil(next_tick));
+        }
     }
 }
 
-pub fn run(start_minimized: bool) -> eframe::Result<()> {
-    let saved = match Settings::load() {
+impl ApplicationHandler<UserEvent> for Host {
+    fn resumed(&mut self, events: &ActiveEventLoop) {
+        if self.window.is_none() {
+            if let Err(e) = self.open(events) {
+                self.error = Some(e);
+                events.exit();
+                return;
+            }
+        }
+        self.tick(events);
+    }
+
+    fn window_event(&mut self, events: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        let scale = self
+            .window
+            .as_ref()
+            .map_or(1.0, |(w, _)| w.scale_factor() as f32);
+        match event {
+            WindowEvent::CloseRequested => {
+                // Le bouton fermer réduit dans la zone de notification : le moteur
+                // audio et l'isolation restent actifs.
+                if !self.hidden {
+                    self.hidden = true;
+                    crate::tray::minimize_window(self.main_hwnd);
+                    self.core.save_if_dirty();
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                if let Err(e) = self.redraw() {
+                    self.error = Some(e);
+                    events.exit();
+                }
+            }
+            WindowEvent::Resized(_)
+            | WindowEvent::ScaleFactorChanged { .. }
+            | WindowEvent::Occluded(false)
+            | WindowEvent::Focused(true) => {
+                self.exposed = true;
+                if let Some((window, _)) = &self.window {
+                    window.request_redraw();
+                }
+            }
+            // Le relâchement peut ne jamais arriver quand une autre fenêtre prend le focus.
+            WindowEvent::Focused(false) => self.send(Event::PointerCancel),
+            WindowEvent::CursorMoved { position, .. } => {
+                self.send(Event::PointerMoved(vec2(
+                    position.x as f32 / scale,
+                    position.y as f32 / scale,
+                )));
+            }
+            WindowEvent::CursorLeft { .. } => self.send(Event::PointerLeft),
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Left,
+                ..
+            } => self.send(match state {
+                ElementState::Pressed => Event::PointerDown,
+                ElementState::Released => Event::PointerUp,
+            }),
+            WindowEvent::MouseWheel { delta, .. } => {
+                let dy = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y * 48.0,
+                    MouseScrollDelta::PixelDelta(p) => p.y as f32 / scale,
+                };
+                self.send(Event::Scroll(-dy));
+            }
+            WindowEvent::Touch(touch) => {
+                let at = vec2(
+                    touch.location.x as f32 / scale,
+                    touch.location.y as f32 / scale,
+                );
+                self.send(Event::PointerMoved(at));
+                match touch.phase {
+                    TouchPhase::Started => self.send(Event::PointerDown),
+                    TouchPhase::Ended => {
+                        self.send(Event::PointerUp);
+                        self.send(Event::PointerLeft);
+                    }
+                    TouchPhase::Cancelled => self.send(Event::PointerCancel),
+                    TouchPhase::Moved => {}
+                }
+            }
+            WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                self.keyboard(&event.logical_key, event.text.as_deref());
+            }
+            _ => {}
+        }
+    }
+
+    fn user_event(&mut self, events: &ActiveEventLoop, event: UserEvent) {
+        match event {
+            UserEvent::Wake => self.tick(events),
+        }
+    }
+
+    fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+        self.about_to_wait_impl(events);
+    }
+
+    fn exiting(&mut self, _events: &ActiveEventLoop) {
+        self.shutdown_core();
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        self.shutdown_core();
+    }
+}
+
+/// Lance l'interface graphique. Avec `start_minimized`, le moteur démarre sans
+/// fenêtre (quelques dizaines de ms, ~0 % CPU) puis la fenêtre est créée à la
+/// demande depuis le tray, sans coupure audio.
+pub fn run(start_minimized: bool) -> Result<(), Box<dyn Error>> {
+    let mut saved = match Settings::load() {
         Ok(s) => s,
         Err(e) => {
             logger::error(format!("Chargement des réglages : {e}"));
             None
         }
     };
-    if start_minimized {
-        return match run_headless(saved) {
-            HeadlessExit::Quit => Ok(()),
-            HeadlessExit::OpenUi(core) => {
-                let options = build_native_options(core.window_size, core.window_pos);
-                eframe::run_native(
-                    "DFW Audio Router",
-                    options,
-                    Box::new(move |cc| Ok(Box::new(App::from_core(cc, *core)))),
-                )
-            }
-        };
+    let existing = if start_minimized {
+        match run_headless(saved.take()) {
+            HeadlessExit::Quit => return Ok(()),
+            HeadlessExit::OpenUi(core) => Some(*core),
+        }
+    } else {
+        None
+    };
+    let events = EventLoop::<UserEvent>::with_user_event().build()?;
+    let proxy = events.create_proxy();
+    let mut host = match existing {
+        Some(core) => Host::from_core(core, proxy),
+        None => Host::new(saved, proxy),
+    };
+    events.run_app(&mut host)?;
+    match host.error.take() {
+        Some(e) => Err(e),
+        None => Ok(()),
     }
-    let options = build_native_options(
-        saved.as_ref().and_then(|s| s.window_size),
-        saved.as_ref().and_then(|s| s.window_pos),
-    );
-    eframe::run_native(
-        "DFW Audio Router",
-        options,
-        Box::new(move |cc| Ok(Box::new(App::new(cc, saved)))),
-    )
-}
-
-#[allow(dead_code)]
-fn _keep_pos2() -> egui::Pos2 {
-    pos2(0.0, 0.0)
-}
-
-#[allow(dead_code)]
-fn _keep_stroke_kind() -> StrokeKind {
-    StrokeKind::Inside
 }

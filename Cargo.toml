@@ -18,8 +18,13 @@ name = "dfw-audio"
 path = "src/main.rs"
 
 [dependencies]
-eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow"] }
-egui = "0.31.1"
+# UI : bibliothèque de composants peak-rust (renderer logiciel, sans sa feature
+# `window` : DFW Audio Router fournit son propre hôte winit/softbuffer pour gérer
+# le tray, la position de fenêtre et le réveil depuis les threads audio).
+peak-rust = { git = "https://github.com/isaiahagi/peak-rust", rev = "30877de24e1f42dea38725c1757d3c89b9c4cab3", default-features = false }
+winit = "0.30"
+softbuffer = "0.4"
+arboard = { version = "3", default-features = false }
 rfd = { version = "0.15.4", default-features = false }
 parking_lot = "0.12.5"
 crossbeam-channel = "0.5.17"
