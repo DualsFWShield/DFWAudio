@@ -134,44 +134,49 @@ pub enum IsolationStatus {
     NoDefaultDevice,
 }
 
-/// Choisit le meilleur périphérique « puits » parmi les sorties actives de Windows
-/// qui ne sont PAS utilisées comme sorties actives par DFW Audio Router.
-pub fn pick_sink_candidate(render: &[DeviceInfo], active_output_ids: &[String]) -> Option<SinkCandidate> {
-    // Priorité 0 : un câble virtuel géré par DFW Audio Router inutilisé.
-    if let Some(d) = render.iter().find(|d| {
-        d.is_virtual
-            && !active_output_ids.contains(&d.id)
-            && d.name.to_lowercase().contains("dfw")
-    }) {
-        return Some(SinkCandidate {
+/// Classe tous les périphériques « puits » possibles, du meilleur au moins bon :
+/// 0) câble(s) virtuel(s) DFW inutilisé(s), 1) autre câble/périphérique virtuel
+/// inutilisé, 2) sortie physique secondaire inutilisée (qui sera mise en muet).
+/// Les sorties actives de DFW Audio Router sont exclues.
+pub fn rank_sink_candidates(render: &[DeviceInfo], active_output_ids: &[String]) -> Vec<SinkCandidate> {
+    let free = |d: &&DeviceInfo| !active_output_ids.contains(&d.id);
+    let mut out = Vec::new();
+    for d in render
+        .iter()
+        .filter(free)
+        .filter(|d| d.is_virtual && d.name.to_lowercase().contains("dfw"))
+    {
+        out.push(SinkCandidate {
             device_id: d.id.clone(),
             name: d.short_name(),
             is_virtual: true,
         });
     }
-    // Priorité 1 : tout autre câble/périphérique virtuel inutilisé par DFW.
-    if let Some(d) = render
+    for d in render
         .iter()
-        .find(|d| d.is_virtual && !active_output_ids.contains(&d.id))
+        .filter(free)
+        .filter(|d| d.is_virtual && !d.name.to_lowercase().contains("dfw"))
     {
-        return Some(SinkCandidate {
+        out.push(SinkCandidate {
             device_id: d.id.clone(),
             name: d.short_name(),
             is_virtual: true,
         });
     }
-    // Priorité 2 : une sortie physique secondaire inutilisée (qui sera mise en muet).
-    if let Some(d) = render
-        .iter()
-        .find(|d| !d.is_virtual && !active_output_ids.contains(&d.id))
-    {
-        return Some(SinkCandidate {
+    for d in render.iter().filter(free).filter(|d| !d.is_virtual) {
+        out.push(SinkCandidate {
             device_id: d.id.clone(),
             name: d.short_name(),
             is_virtual: false,
         });
     }
-    None
+    out
+}
+
+/// Choisit le meilleur périphérique « puits » parmi les sorties actives de Windows
+/// qui ne sont PAS utilisées comme sorties actives par DFW Audio Router.
+pub fn pick_sink_candidate(render: &[DeviceInfo], active_output_ids: &[String]) -> Option<SinkCandidate> {
+    rank_sink_candidates(render, active_output_ids).into_iter().next()
 }
 
 /// Gère le basculement temporaire de la sortie par défaut Windows vers un puits
@@ -203,6 +208,17 @@ impl IsolationManager {
 
     pub fn active_sink(&self) -> Option<&SinkCandidate> {
         self.active_sink.as_ref()
+    }
+
+    /// Sortie par défaut Windows d'avant l'activation de l'isolation.
+    pub fn previous_default_id(&self) -> Option<&str> {
+        self.previous_default_id.as_deref()
+    }
+
+    /// Réinjecte la sortie par défaut mémorisée dans les réglages (reprise après
+    /// un arrêt interrompu de l'application pendant l'isolation).
+    pub fn set_previous_default_id(&mut self, id: Option<String>) {
+        self.previous_default_id = id;
     }
 
     pub fn status(&self, render: &[DeviceInfo], active_output_ids: &[String]) -> IsolationStatus {

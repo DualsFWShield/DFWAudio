@@ -459,15 +459,29 @@ fn worker(shared: Arc<Shared>, rx: Receiver<Command>, callback_tx: Sender<Comman
 
         // 1) Variations externes de l'endpoint reportées sur le volume master.
         if let Some(s) = session.as_mut() {
-            if sync {
-                sync_external(s, &shared);
-            }
-            if s.tracker.poll_pending_mute(Instant::now()) {
-                let next = !shared.mute.load(Ordering::Relaxed);
-                shared.mute.store(next, Ordering::Relaxed);
-                shared.publish_gain();
-                shared.notify_wake();
+            let want_mode = endpoint_mode(
+                shared.isolated_sink.load(Ordering::Acquire),
+                s.is_virtual,
+                shared.sink_force_muted.load(Ordering::Acquire),
+            );
+            if want_mode != s.mode {
+                // Transition de mode en cours (activation/restauration de
+                // l'isolation) : les changements de muet de l'endpoint viennent
+                // de l'isolation elle-même (ex. dé-mute du puits physique à la
+                // restauration) et ne doivent jamais être interprétés comme un
+                // appui utilisateur sur la touche Muet.
                 push = true;
+            } else {
+                if sync {
+                    sync_external(s, &shared);
+                }
+                if s.tracker.poll_pending_mute(Instant::now()) {
+                    let next = !shared.mute.load(Ordering::Relaxed);
+                    shared.mute.store(next, Ordering::Relaxed);
+                    shared.publish_gain();
+                    shared.notify_wake();
+                    push = true;
+                }
             }
         }
 

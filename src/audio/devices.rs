@@ -16,7 +16,7 @@ use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Media::Audio::{
     eCapture, eConsole, eRender, IAudioClient, IMMDevice, IMMDeviceEnumerator,
     MMDeviceEnumerator, PKEY_AudioEngine_DeviceFormat, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
-    AUDCLNT_SHAREMODE_EXCLUSIVE, DEVICE_STATE_ACTIVE,
+    AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE_ACTIVE,
 };
 use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL, STGM_READ};
@@ -336,6 +336,35 @@ fn read_store_device_format(store: &IPropertyStore) -> Option<AudioFormat> {
         }
         parse_wave_format(blob.pBlobData as *const WAVEFORMATEX).ok()
     }
+}
+
+/// Vérifie qu'un point de lecture peut réellement ouvrir un flux partagé
+/// (WASAPI `Initialize` sans `Start`). Détecte les puits présents dans Windows
+/// mais inutilisables, par exemple un câble virtuel resté marqué « en cours
+/// d'utilisation » (`AUDCLNT_E_DEVICE_IN_USE`) : y basculer la sortie par défaut
+/// rendrait tout le son système muet.
+pub fn render_endpoint_usable(device_id: &str) -> Result<(), String> {
+    let _com = ComGuard::new();
+    let enumerator: IMMDeviceEnumerator =
+        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+            .map_err(|e| format!("énumérateur audio indisponible : {e}"))?;
+    let device = open_device(&enumerator, device_id)?;
+    let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }
+        .map_err(|e| format!("activation du périphérique impossible : {e}"))?;
+    let mix = unsafe { client.GetMixFormat() }
+        .map_err(|e| format!("format mixte indisponible : {e}"))?;
+    let result = unsafe {
+        client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 0, 0, &*mix, None)
+    };
+    unsafe { CoTaskMemFree(Some(mix as _)) };
+    result.map_err(|e| {
+        let code = e.code().0 as u32;
+        if code == 0x8889_000A {
+            "périphérique occupé (AUDCLNT_E_DEVICE_IN_USE) : redémarrez Windows pour libérer le pilote audio".into()
+        } else {
+            format!("flux partagé refusé (0x{code:08X})")
+        }
+    })
 }
 
 fn endpoint_mix_format(device: &IMMDevice) -> Option<AudioFormat> {

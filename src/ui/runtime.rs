@@ -6,11 +6,15 @@
 use crate::audio::capture::CaptureTarget;
 use crate::audio::devices::{
     apply_capabilities, device_matches_cable_name, enumerate_devices_fast,
-    mark_managed_virtual_devices, probe_capabilities_by_id, DeviceCapabilities, DeviceInfo, Flow,
+    mark_managed_virtual_devices, probe_capabilities_by_id, render_endpoint_usable,
+    DeviceCapabilities, DeviceInfo, Flow,
 };
 use crate::audio::format::AudioFormat;
 use crate::audio::hotplug::{HotplugEvent, HotplugWatcher};
-use crate::audio::isolation::{IsolationManager, IsolationStatus, SinkCandidate};
+use crate::audio::isolation::{
+    rank_sink_candidates, set_default_render_endpoint, IsolationManager, IsolationStatus,
+    SinkCandidate,
+};
 use crate::audio::output::OutputControl;
 use crate::audio::sessions::{enumerate_audio_apps, AudioAppInfo};
 use crate::audio::system_volume::MasterVolume;
@@ -154,6 +158,9 @@ pub(super) struct AppCore {
     pub(super) window_pos: Option<[f32; 2]>,
 
     pub(super) pending_restore: Option<Settings>,
+    /// Sortie par défaut Windows à restaurer si l'isolation était encore active
+    /// au démarrage (arrêt brutal précédent).
+    pub(super) iso_previous_default: Option<String>,
     last_saved: Option<Settings>,
     save_dirty_since: Option<Instant>,
     last_tray_state: TrayState,
@@ -181,6 +188,7 @@ impl AppCore {
         let mut global_hotkeys = true;
         let mut window_size = None;
         let mut window_pos = None;
+        let mut iso_previous_default = None;
         let mut view = ActiveView::Sources;
 
         if let Some(s) = saved {
@@ -193,6 +201,7 @@ impl AppCore {
             global_hotkeys = s.global_hotkeys;
             window_size = s.window_size;
             window_pos = s.window_pos;
+            iso_previous_default = s.isolation_previous_default.clone();
             if let Some(sel) = &s.selected {
                 view = ActiveView::Output(sel.clone());
             }
@@ -257,6 +266,7 @@ impl AppCore {
             window_size,
             window_pos,
             pending_restore,
+            iso_previous_default,
             last_saved: None,
             save_dirty_since: None,
             last_tray_state: TrayState::default(),
@@ -486,10 +496,48 @@ impl AppCore {
 
     // ------------------------------------------------------------ isolation
 
+    /// Premier puits réellement utilisable (flux partagé ouvrable), en essayant
+    /// d'abord `preferred` puis tous les candidats classés par priorité. Évite
+    /// de basculer la sortie par défaut Windows vers un câble virtuel bloqué
+    /// (« périphérique occupé »), ce qui couperait tout le son système.
+    pub(super) fn resolve_operational_sink(
+        &self,
+        preferred: Option<&SinkCandidate>,
+    ) -> Option<SinkCandidate> {
+        let mut candidates: Vec<SinkCandidate> = Vec::new();
+        if let Some(p) = preferred {
+            candidates.push(p.clone());
+        }
+        for c in rank_sink_candidates(&self.render, &self.order) {
+            if !candidates.iter().any(|x| x.device_id == c.device_id) {
+                candidates.push(c);
+            }
+        }
+        for c in candidates {
+            match render_endpoint_usable(&c.device_id) {
+                Ok(()) => return Some(c),
+                Err(e) => logger::warn(format!(
+                    "Isolation anti-écho : puits « {} » indisponible — {e}",
+                    c.name
+                )),
+            }
+        }
+        None
+    }
+
     pub(super) fn activate_isolation_with(&mut self, sink: &SinkCandidate, headless: bool) {
+        if let Err(e) = render_endpoint_usable(&sink.device_id) {
+            self.set_error(format!(
+                "Isolation anti-écho : « {} » n'est pas utilisable ({e}).",
+                sink.name
+            ));
+            return;
+        }
         let flag = self.master.sink_force_muted_flag();
         match self.isolation.activate(sink, &flag) {
             Ok(()) => {
+                self.iso_previous_default =
+                    self.isolation.previous_default_id().map(str::to_string);
                 self.master.refresh();
                 self.request_devices(true, headless);
                 self.set_info(format!(
@@ -506,6 +554,64 @@ impl AppCore {
         }
     }
 
+    /// Choisit le meilleur puits utilisable (en privilégiant `preferred`) et
+    /// active l'isolation dessus.
+    pub(super) fn activate_best_isolation(
+        &mut self,
+        preferred: Option<&SinkCandidate>,
+        headless: bool,
+    ) {
+        let Some(sink) = self.resolve_operational_sink(preferred) else {
+            self.set_error(
+                "Isolation anti-écho : aucune sortie utilisable comme puits (câble virtuel occupé ou sortie indisponible).",
+            );
+            return;
+        };
+        self.activate_isolation_with(&sink, headless);
+    }
+
+    /// Si un arrêt brutal a laissé la sortie par défaut Windows sur un câble
+    /// virtuel alors que l'isolation était active, restaure la sortie d'origine
+    /// enregistrée dans les réglages.
+    fn recover_isolation_default(&mut self, headless: bool) -> bool {
+        let Some(prev) = self.iso_previous_default.clone() else {
+            return false;
+        };
+        if !self.render.iter().any(|d| d.id == prev) {
+            // Sortie d'origine momentanément absente : ne pas oublier l'info.
+            return false;
+        }
+        let Some(cur) = self.render.iter().find(|d| d.is_default).cloned() else {
+            return false;
+        };
+        if cur.id == prev {
+            self.iso_previous_default = None;
+            return true;
+        }
+        if cur.is_virtual {
+            match set_default_render_endpoint(&prev) {
+                Ok(()) => {
+                    logger::info(format!(
+                        "Isolation interrompue : sortie par défaut restaurée vers « {} ».",
+                        self.device_name(&prev)
+                    ));
+                    self.iso_previous_default = None;
+                    self.request_devices(true, headless);
+                    return true;
+                }
+                Err(e) => {
+                    logger::warn(format!(
+                        "Isolation interrompue : restauration de la sortie par défaut impossible — {e}"
+                    ));
+                    return false;
+                }
+            }
+        }
+        // L'utilisateur a déjà choisi une autre sortie : rien à restaurer.
+        self.iso_previous_default = None;
+        true
+    }
+
     pub(super) fn maybe_auto_isolate(&mut self, headless: bool) {
         if !self.auto_isolate || self.isolation.is_managed() {
             return;
@@ -516,7 +622,7 @@ impl AppCore {
         {
             if let Some(sink) = suggested_sink {
                 if sink.is_virtual {
-                    self.activate_isolation_with(&sink, headless);
+                    self.activate_best_isolation(Some(&sink), headless);
                     return;
                 }
                 let vc = self.virtual_cables.snapshot();
@@ -530,7 +636,7 @@ impl AppCore {
                         return;
                     }
                 }
-                self.activate_isolation_with(&sink, headless);
+                self.activate_best_isolation(Some(&sink), headless);
             } else {
                 let vc = self.virtual_cables.snapshot();
                 if vc.driver_installed && vc.run_mode == dfw_virtual_cables::embedded::CableRunMode::Service {
@@ -550,6 +656,7 @@ impl AppCore {
         let flag = self.master.sink_force_muted_flag();
         if self.isolation.is_managed() {
             self.isolation.restore(&flag);
+            self.iso_previous_default = None;
             self.master.refresh();
             self.request_devices(true, headless);
             self.set_info("Sortie par défaut Windows restaurée.");
@@ -559,7 +666,7 @@ impl AppCore {
             IsolationStatus::DoublePlaybackRisk {
                 suggested_sink: Some(sink),
                 ..
-            } if sink.is_virtual => self.activate_isolation_with(&sink, headless),
+            } if sink.is_virtual => self.activate_best_isolation(Some(&sink), headless),
             IsolationStatus::DoublePlaybackRisk { suggested_sink, .. } => {
                 let vc = self.virtual_cables.snapshot();
                 if vc.driver_installed {
@@ -579,7 +686,7 @@ impl AppCore {
                     return;
                 }
                 if let Some(phys) = suggested_sink {
-                    self.activate_isolation_with(&phys, headless);
+                    self.activate_best_isolation(Some(&phys), headless);
                 } else {
                     self.set_error(
                         "Aucune sortie disponible pour isoler : installez usbip-win2 dans « Sources & Applis → Câbles virtuels intégrés » ou laissez une sortie secondaire libre.",
@@ -631,6 +738,7 @@ impl AppCore {
         if matches_active_sink {
             let flag = self.master.sink_force_muted_flag();
             self.isolation.restore(&flag);
+            self.iso_previous_default = None;
             self.master.refresh();
         }
         if self
@@ -660,6 +768,7 @@ impl AppCore {
         let flag = self.master.sink_force_muted_flag();
         if self.isolation.is_managed() {
             self.isolation.restore(&flag);
+            self.iso_previous_default = None;
         }
         let sink = SinkCandidate {
             device_id: dev.id.clone(),
@@ -681,13 +790,14 @@ impl AppCore {
                 let flag = self.master.sink_force_muted_flag();
                 if self.isolation.is_managed() {
                     self.isolation.restore(&flag);
+                    self.iso_previous_default = None;
                 }
                 let sink = SinkCandidate {
                     device_id: dev.id.clone(),
                     name: dev.short_name(),
                     is_virtual: true,
                 };
-                self.activate_isolation_with(&sink, headless);
+                self.activate_best_isolation(Some(&sink), headless);
                 return;
             }
         }
@@ -708,17 +818,19 @@ impl AppCore {
                         d.is_virtual
                             && !self.order.contains(&d.id)
                             && d.name.to_lowercase().contains("dfw")
+                            && render_endpoint_usable(&d.id).is_ok()
                     })
                     .cloned()
                 {
                     let flag = self.master.sink_force_muted_flag();
                     self.isolation.restore(&flag);
+                    self.iso_previous_default = None;
                     let sink = SinkCandidate {
                         device_id: dev.id.clone(),
                         name: dev.short_name(),
                         is_virtual: true,
                     };
-                    self.activate_isolation_with(&sink, headless);
+                    self.activate_best_isolation(Some(&sink), headless);
                 }
             }
         }
@@ -920,6 +1032,7 @@ impl AppCore {
     // ------------------------------------------------------------ réglages & profils
 
     pub(super) fn restore_settings(&mut self, headless: bool) {
+        self.recover_isolation_default(headless);
         let Some(saved) = self.pending_restore.take() else {
             return;
         };
@@ -978,6 +1091,10 @@ impl AppCore {
 
         self.maybe_auto_isolate(headless);
         self.last_saved = Some(self.current_settings());
+        if saved.isolation_previous_default != self.iso_previous_default {
+            let snap = self.current_settings();
+            self.write_settings(&snap);
+        }
     }
 
     pub(super) fn current_settings(&self) -> Settings {
@@ -1024,6 +1141,7 @@ impl AppCore {
             global_hotkeys: self.global_hotkeys,
             window_size: self.window_size,
             window_pos: self.window_pos,
+            isolation_previous_default: self.iso_previous_default.clone(),
         }
     }
 
@@ -1311,6 +1429,10 @@ impl AppCore {
         }
         let flag = self.master.sink_force_muted_flag();
         self.isolation.restore(&flag);
+        self.iso_previous_default = None;
+        // Persiste immédiatement la sortie par défaut restaurée dans les
+        // réglages, pour que l'état enregistré corresponde à Windows.
+        self.save_if_dirty();
         self.virtual_cables.shutdown();
         self.hotplug = None;
         self.engine.shutdown();

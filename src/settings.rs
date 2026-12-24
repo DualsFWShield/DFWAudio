@@ -294,6 +294,10 @@ pub struct Settings {
     pub global_hotkeys: bool,
     pub window_size: Option<[f32; 2]>,
     pub window_pos: Option<[f32; 2]>,
+    /// Sortie par défaut Windows d'avant l'isolation anti-écho : conservée le
+    /// temps de l'isolation pour pouvoir la restaurer même après un arrêt
+    /// brutal (coupure de courant, fin de tâche forcée).
+    pub isolation_previous_default: Option<String>,
 }
 
 impl Default for Settings {
@@ -318,6 +322,7 @@ impl Default for Settings {
             global_hotkeys: true,
             window_size: None,
             window_pos: None,
+            isolation_previous_default: None,
         }
     }
 }
@@ -368,6 +373,13 @@ impl Settings {
             if !x.is_finite() || !y.is_finite() || x < -4000.0 || y < -4000.0 || x > 10000.0 || y > 10000.0 {
                 self.window_pos = None;
             }
+        }
+        if self
+            .isolation_previous_default
+            .as_deref()
+            .is_some_and(|id| id.trim().is_empty())
+        {
+            self.isolation_previous_default = None;
         }
     }
 
