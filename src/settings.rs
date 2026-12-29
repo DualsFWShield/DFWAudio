@@ -3,9 +3,12 @@
 //! Migration transparente des anciens fichiers v0.1 (EQ 3 bandes, `live_target`).
 
 use crate::audio::capture::CaptureTarget;
-use crate::audio::output::{LatencyMode, OutputControl, StreamMode};
+use crate::audio::output::{LatencyMode, OutputControl, StreamMode, MAX_GAIN};
 use crate::engine::RouteSpec;
-use crate::filter::{default_eq_bands, EqBand, FilterSlope, EQ_BANDS};
+use crate::filter::{
+    default_eq_bands, EqBand, FilterSlope, DEFAULT_NOTCH_DB, DEFAULT_NOTCH_HZ, DEFAULT_NOTCH_Q,
+    EQ_BANDS, NOTCH_MAX_DB, NOTCH_MAX_HZ, NOTCH_MAX_Q, NOTCH_MIN_DB, NOTCH_MIN_HZ, NOTCH_MIN_Q,
+};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -38,6 +41,10 @@ pub struct OutputSettings {
     pub lpf_enabled: bool,
     pub lpf_hz: f32,
     pub lpf_slope: FilterSlope,
+    pub notch_enabled: bool,
+    pub notch_hz: f32,
+    pub notch_gain_db: f32,
+    pub notch_q: f32,
     pub invert: bool,
     pub delay_ms: f32,
 }
@@ -64,6 +71,10 @@ impl Default for OutputSettings {
             lpf_enabled: false,
             lpf_hz: 16_000.0,
             lpf_slope: FilterSlope::Db12,
+            notch_enabled: false,
+            notch_hz: DEFAULT_NOTCH_HZ,
+            notch_gain_db: DEFAULT_NOTCH_DB,
+            notch_q: DEFAULT_NOTCH_Q,
             invert: false,
             delay_ms: 0.0,
         }
@@ -98,6 +109,10 @@ impl OutputSettings {
             lpf_enabled: c.lpf_enabled(),
             lpf_hz: c.lpf_hz(),
             lpf_slope: c.lpf_slope(),
+            notch_enabled: c.notch_enabled(),
+            notch_hz: c.notch_hz(),
+            notch_gain_db: c.notch_gain_db(),
+            notch_q: c.notch_q(),
             invert: c.invert(),
             delay_ms: c.delay_ms(),
         }
@@ -128,10 +143,14 @@ impl OutputSettings {
 
     pub fn sanitize(&mut self) {
         let d = Self::default();
-        self.gain = finite_or(self.gain, d.gain).clamp(0.0, 1.5);
+        self.gain = finite_or(self.gain, d.gain).clamp(0.0, MAX_GAIN);
         self.balance = finite_or(self.balance, 0.0).clamp(-1.0, 1.0);
         self.hpf_hz = finite_or(self.hpf_hz, d.hpf_hz).clamp(20.0, 2_000.0);
         self.lpf_hz = finite_or(self.lpf_hz, d.lpf_hz).clamp(20.0, 20_000.0);
+        self.notch_hz = finite_or(self.notch_hz, d.notch_hz).clamp(NOTCH_MIN_HZ, NOTCH_MAX_HZ);
+        self.notch_gain_db =
+            finite_or(self.notch_gain_db, d.notch_gain_db).clamp(NOTCH_MIN_DB, NOTCH_MAX_DB);
+        self.notch_q = finite_or(self.notch_q, d.notch_q).clamp(NOTCH_MIN_Q, NOTCH_MAX_Q);
         self.delay_ms = finite_or(self.delay_ms, d.delay_ms).clamp(0.0, 200.0);
         let bands = self.effective_bands();
         self.bands = Some(bands);
@@ -165,6 +184,10 @@ impl OutputSettings {
         c.set_lpf_enabled(s.lpf_enabled);
         c.set_lpf_hz(s.lpf_hz);
         c.set_lpf_slope(s.lpf_slope);
+        c.set_notch_enabled(s.notch_enabled);
+        c.set_notch_hz(s.notch_hz);
+        c.set_notch_gain_db(s.notch_gain_db);
+        c.set_notch_q(s.notch_q);
         c.set_invert(s.invert);
         c.set_delay_ms(s.delay_ms);
     }
@@ -268,6 +291,74 @@ impl Profile {
     }
 }
 
+/// Règle de bascule automatique (Device Switcher) : lorsqu'un périphérique
+/// correspondant est connecté (ex. casque Nothing), redirige le son selon
+/// la règle puis restaure l'état précédent dès sa déconnexion.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SwitchRule {
+    pub id: String,
+    pub name: String,
+    pub match_text: String,
+    pub device_id: Option<String>,
+    pub enabled: bool,
+    pub exclusive_only: bool,
+    pub profile: Option<String>,
+    pub auto_isolate: bool,
+    pub output_settings: Option<OutputSettings>,
+}
+
+impl Default for SwitchRule {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            match_text: String::new(),
+            device_id: None,
+            enabled: true,
+            exclusive_only: true,
+            profile: None,
+            auto_isolate: false,
+            output_settings: None,
+        }
+    }
+}
+
+impl SwitchRule {
+    pub fn sanitize(&mut self) {
+        self.match_text = self.match_text.trim().to_string();
+        self.name = self.name.trim().to_string();
+        if self.name.is_empty() {
+            self.name = if !self.match_text.is_empty() {
+                self.match_text.clone()
+            } else {
+                "Règle".into()
+            };
+        }
+        if self.id.trim().is_empty() {
+            let base = if !self.match_text.is_empty() {
+                self.match_text.to_lowercase()
+            } else {
+                self.name.to_lowercase()
+            };
+            self.id = format!("sw:{base}");
+        }
+        if self
+            .device_id
+            .as_deref()
+            .is_some_and(|s| s.trim().is_empty())
+        {
+            self.device_id = None;
+        }
+        if self.profile.as_deref().is_some_and(|s| s.trim().is_empty()) {
+            self.profile = None;
+        }
+        if let Some(os) = &mut self.output_settings {
+            os.sanitize();
+        }
+    }
+}
+
 /// Tous les réglages de l'application.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -292,6 +383,8 @@ pub struct Settings {
     pub start_minimized: bool,
     pub auto_isolate: bool,
     pub global_hotkeys: bool,
+    pub device_switcher_enabled: bool,
+    pub switch_rules: Vec<SwitchRule>,
     pub window_size: Option<[f32; 2]>,
     pub window_pos: Option<[f32; 2]>,
     /// Sortie par défaut Windows d'avant l'isolation anti-écho : conservée le
@@ -320,6 +413,8 @@ impl Default for Settings {
             start_minimized: true,
             auto_isolate: false,
             global_hotkeys: true,
+            device_switcher_enabled: true,
+            switch_rules: Vec::new(),
             window_size: None,
             window_pos: None,
             isolation_previous_default: None,
@@ -364,6 +459,11 @@ impl Settings {
                 r.sanitize();
             }
         }
+        for rule in &mut self.switch_rules {
+            rule.sanitize();
+        }
+        self.switch_rules
+            .retain(|r| !r.match_text.is_empty() || r.device_id.is_some());
         if let Some([w, h]) = self.window_size {
             if !w.is_finite() || !h.is_finite() || w < 640.0 || h < 420.0 {
                 self.window_size = None;
@@ -558,7 +658,7 @@ mod tests {
         };
         s.apply(&ctl);
         assert_eq!(ctl.alias().as_deref(), Some("Bureau"));
-        assert_eq!(ctl.gain(), 1.5);
+        assert_eq!(ctl.gain(), MAX_GAIN);
         assert_eq!(ctl.balance(), -1.0);
         assert!(ctl.mono());
         assert!(!ctl.limiter());
@@ -620,6 +720,10 @@ mod tests {
                 lpf_enabled: true,
                 lpf_hz: 110.0,
                 lpf_slope: FilterSlope::Db24,
+                notch_enabled: true,
+                notch_hz: 155.0,
+                notch_gain_db: -14.0,
+                notch_q: 9.5,
                 invert: false,
                 delay_ms: 8.0,
                 ..OutputSettings::default()
@@ -644,7 +748,25 @@ mod tests {
             outputs: vec![out.clone()],
             routes: vec![route.clone()],
         };
-        let s = Settings {
+        let rule = SwitchRule {
+            id: "sw:nothing".into(),
+            name: "Nothing".into(),
+            match_text: "Nothing".into(),
+            device_id: None,
+            enabled: true,
+            exclusive_only: true,
+            profile: Some("Soir".into()),
+            auto_isolate: true,
+            output_settings: Some(OutputSettings {
+                gain: 1.4,
+                notch_enabled: true,
+                notch_hz: 180.0,
+                notch_gain_db: -10.0,
+                notch_q: 6.0,
+                ..OutputSettings::default()
+            }),
+        };
+        let mut s = Settings {
             latency: LatencyMode::Balanced,
             stream_mode: StreamMode::Shared,
             outputs: vec![out],
@@ -652,8 +774,11 @@ mod tests {
             profiles: vec![profile],
             active_profile: Some("Soir".into()),
             master_volume: 0.65,
+            device_switcher_enabled: true,
+            switch_rules: vec![rule],
             ..Settings::default()
         };
+        s.sanitize();
         s.save_to(&path).expect("save_to OK");
         let loaded = Settings::load_from(&path)
             .expect("load_from OK")

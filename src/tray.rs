@@ -46,6 +46,7 @@ pub enum TrayAction {
     Show,
     ToggleMasterMute,
     ToggleIsolation,
+    SuspendSwitch,
     SelectProfile(String),
     Quit,
 }
@@ -58,6 +59,7 @@ pub struct TrayState {
     pub isolated: bool,
     pub profiles: Vec<String>,
     pub active_profile: Option<String>,
+    pub active_switch_label: Option<String>,
 }
 
 const TRAY_ICON_ID: u32 = 1;
@@ -69,6 +71,7 @@ const CMD_SHOW: usize = 1;
 const CMD_MUTE: usize = 2;
 const CMD_ISOLATE: usize = 3;
 const CMD_QUIT: usize = 4;
+const CMD_SUSPEND_SWITCH: usize = 5;
 const CMD_PROFILE_BASE: usize = 1000;
 const HOTKEY_MUTE_ID: i32 = 1;
 const TRAY_RETRY_TIMER_ID: usize = 1;
@@ -139,6 +142,15 @@ pub fn show_in_taskbar(hwnd: isize) {
     with_taskbar(hwnd, |tb, hwnd| unsafe {
         let _ = tb.AddTab(hwnd);
     });
+}
+
+pub fn focus_window(hwnd: isize) {
+    if hwnd != 0 {
+        unsafe {
+            let _ = ShowWindow(HWND(hwnd as _), SW_RESTORE);
+            let _ = SetForegroundWindow(HWND(hwnd as _));
+        }
+    }
 }
 
 fn with_taskbar(hwnd: isize, f: impl FnOnce(&ITaskbarList, HWND)) {
@@ -291,11 +303,15 @@ fn build_tooltip(state: &TrayState) -> String {
     } else {
         format!("{} sorties", state.output_count)
     };
-    if state.isolated {
+    let mut tip = if state.isolated {
         format!("DFW Audio Router · {vol} · {outs} · isolé")
     } else {
         format!("DFW Audio Router · {vol} · {outs}")
+    };
+    if let Some(sw) = &state.active_switch_label {
+        tip.push_str(&format!(" · Bascule : {sw}"));
     }
+    tip
 }
 
 fn sync_hotkey(hwnd: HWND) {
@@ -451,6 +467,11 @@ unsafe fn show_menu(hwnd: HWND) {
         CMD_ISOLATE,
         w!("Isolation anti-écho"),
     );
+    if let Some(sw) = &st.active_switch_label {
+        let label = format!("Revenir aux sorties normales ({sw})");
+        let wide: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
+        let _ = AppendMenuW(menu, MF_STRING, CMD_SUSPEND_SWITCH, PCWSTR(wide.as_ptr()));
+    }
 
     if !st.profiles.is_empty() {
         if let Ok(sub) = CreatePopupMenu() {
@@ -553,6 +574,7 @@ unsafe extern "system" fn wnd_proc(
                 CMD_SHOW => send_action(TrayAction::Show),
                 CMD_MUTE => send_action(TrayAction::ToggleMasterMute),
                 CMD_ISOLATE => send_action(TrayAction::ToggleIsolation),
+                CMD_SUSPEND_SWITCH => send_action(TrayAction::SuspendSwitch),
                 CMD_QUIT => send_action(TrayAction::Quit),
                 c if c >= CMD_PROFILE_BASE => {
                     let idx = c - CMD_PROFILE_BASE;

@@ -7,6 +7,11 @@
 /// À 10 % du curseur : 0,1^2,4 ≈ 0,004 (−48,0 dB).
 pub const PERCEPTUAL_EXPONENT: f32 = 2.4;
 
+/// Position maximale du curseur de sortie (`1.0` = 0 dB, `1.75` = +15 dB).
+pub const MAX_OUTPUT_SLIDER: f32 = 1.75;
+/// Boost maximal en dB au-dessus du gain unitaire.
+pub const MAX_OUTPUT_BOOST_DB: f32 = 15.0;
+
 /// Convertit une position de curseur master `[0.0 ..= 1.0]` en gain linéaire `[0.0 ..= 1.0]`.
 #[inline]
 pub fn master_slider_to_gain(slider: f32) -> f32 {
@@ -16,19 +21,19 @@ pub fn master_slider_to_gain(slider: f32) -> f32 {
     slider.clamp(0.0, 1.0).powf(PERCEPTUAL_EXPONENT)
 }
 
-/// Convertit une position de curseur de sortie `[0.0 ..= 1.5]` en gain linéaire `[0.0 ..= 1.5]`.
-/// - `0.0 ..= 1.0` : courbe perceptive (`s^2.4`, 0 dB à 1.0)
-/// - `1.0 ..= 1.5` : boost linéaire continu (`1.0 ..= 1.5`, soit 0 à +3,5 dB)
+/// Convertit une position de curseur de sortie `[0.0 ..= 1.75]` en gain linéaire.
+/// - `0.0 ..= 1.0` : courbe perceptive (`s^2.4`, −∞ à 0 dB)
+/// - `1.0 ..= 1.75` : boost exponentiel en dB (`+20 dB` par unité, soit 0 à +15 dB)
 #[inline]
 pub fn output_slider_to_gain(slider: f32) -> f32 {
     if !slider.is_finite() || slider <= 0.0 {
         return 0.0;
     }
-    let s = slider.clamp(0.0, 1.5);
+    let s = slider.clamp(0.0, MAX_OUTPUT_SLIDER);
     if s <= 1.0 {
         s.powf(PERCEPTUAL_EXPONENT)
     } else {
-        s
+        10f32.powf((s - 1.0) * 20.0 / 20.0)
     }
 }
 
@@ -78,6 +83,14 @@ mod tests {
         assert!((unity - 1.0).abs() < 1e-6);
         assert!((just_below - unity).abs() < 0.005);
         assert!((just_above - unity).abs() < 0.005);
-        assert!((output_slider_to_gain(1.5) - 1.5).abs() < 1e-6);
+
+        let db6 = gain_to_db(output_slider_to_gain(1.3)).unwrap();
+        let db12 = gain_to_db(output_slider_to_gain(1.6)).unwrap();
+        let db15 = gain_to_db(output_slider_to_gain(MAX_OUTPUT_SLIDER)).unwrap();
+        let db_clamped = gain_to_db(output_slider_to_gain(9.9)).unwrap();
+        assert!((db6 - 6.0).abs() < 0.05, "db6={db6}");
+        assert!((db12 - 12.0).abs() < 0.05, "db12={db12}");
+        assert!((db15 - MAX_OUTPUT_BOOST_DB).abs() < 0.05, "db15={db15}");
+        assert!((db_clamped - MAX_OUTPUT_BOOST_DB).abs() < 0.05, "db_clamped={db_clamped}");
     }
 }

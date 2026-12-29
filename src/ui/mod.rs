@@ -11,10 +11,11 @@ use crate::audio::devices::{device_matches_cable_name, DeviceInfo};
 use crate::audio::isolation::IsolationStatus;
 use crate::audio::output::{LatencyMode, StreamMode, TestSignal, MAX_GAIN};
 use crate::audio::sessions::pretty_exe_name;
+use crate::audio::volume::output_slider_to_gain;
 use crate::autostart;
 use crate::filter::{
     EqPreset, FilterSlope, EQ_BANDS, EQ_MAX_HZ, EQ_MIN_HZ, HPF_MAX_HZ, HPF_MIN_HZ, LPF_MAX_HZ,
-    LPF_MIN_HZ,
+    LPF_MIN_HZ, NOTCH_MAX_DB, NOTCH_MAX_HZ, NOTCH_MAX_Q, NOTCH_MIN_DB, NOTCH_MIN_HZ, NOTCH_MIN_Q,
 };
 use crate::logger;
 use crate::settings::{Profile, Settings};
@@ -25,7 +26,8 @@ use dfw_virtual_cables::embedded::{CableRunMode, ServiceState, StatusTone};
 use peak_rust::prelude::*;
 use peak_rust::render::{ellipsize, line_height, measure, wrap, Weight};
 use runtime::{
-    run_headless, ActiveView, AppCore, HeadlessExit, ToastKind, WakeSignal, APPS_POLL_INTERVAL,
+    match_device_for_rule, run_headless_loop, trim_process_working_set, ActiveView, AppCore,
+    HeadlessExit, ToastKind, WakeSignal, APPS_POLL_INTERVAL,
 };
 use std::collections::HashMap;
 use std::error::Error;
@@ -41,6 +43,7 @@ use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key as WinitKey, ModifiersState, NamedKey};
+use winit::platform::run_on_demand::EventLoopExtRunOnDemand;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{CursorIcon as WinitCursor, Icon as WinitWindowIcon, Window, WindowId};
 
@@ -177,14 +180,15 @@ fn toggle_row(ui: &mut Ui, label: &str, value: bool, tip: Option<&str>) -> Optio
 
 // ---------------------------------------------------------------- hôte winit
 
-struct Host {
+struct Host<'a> {
     runtime: Option<Runtime>,
-    core: AppCore,
+    core: &'a mut AppCore,
     window: Option<(Rc<Window>, Surface)>,
     modifiers: ModifiersState,
     clipboard: Option<arboard::Clipboard>,
     last_frame: Instant,
     last_tick: Instant,
+    opened_at: Instant,
     animating: bool,
     /// Le contenu de la fenêtre a été perdu et doit être représenté.
     exposed: bool,
@@ -193,6 +197,7 @@ struct Host {
     smooth_peaks: HashMap<String, f32>,
     manual_exe_input: String,
     new_cable_name: String,
+    new_switch_pattern: String,
     alias_edits: HashMap<String, String>,
     new_profile_name: String,
     profile_menu_open: bool,
@@ -200,30 +205,24 @@ struct Host {
     show_diagnostics: bool,
     update_state: UpdateCheckState,
     update_rx: Option<Receiver<Result<UpdateStatus, String>>>,
-    hidden: bool,
+    hide_requested: bool,
     quit_requested: bool,
     main_hwnd: isize,
 }
 
-fn make_wake(proxy: EventLoopProxy<UserEvent>) -> WakeSignal {
-    let wake = WakeSignal::new();
+fn bind_wake_proxy(wake: &WakeSignal, proxy: EventLoopProxy<UserEvent>) {
     let proxy = Arc::new(parking_lot::Mutex::new(proxy));
     wake.set(Arc::new(move || {
         let _ = proxy.lock().send_event(UserEvent::Wake);
     }));
-    wake
 }
 
-impl Host {
-    fn new(saved: Option<Settings>, proxy: EventLoopProxy<UserEvent>) -> Self {
-        let wake = make_wake(proxy);
-        let main_hwnd = crate::tray::find_main_window();
-        let core = AppCore::new(saved, wake, main_hwnd, false);
-        Self::assemble(core, main_hwnd)
-    }
-
-    fn from_core(mut core: AppCore, proxy: EventLoopProxy<UserEvent>) -> Self {
-        core.wake = make_wake(proxy);
+impl<'a> Host<'a> {
+    fn from_core(core: &'a mut AppCore, proxy: EventLoopProxy<UserEvent>) -> Self {
+        // Branche le proxy sur le WakeSignal EXISTANT afin que tous les threads
+        // (moteur audio, master volume, tray, hotplug, câbles virtuels) réveillent
+        // la nouvelle fenêtre à chaque réouverture depuis le tray.
+        bind_wake_proxy(&core.wake, proxy);
         let main_hwnd = crate::tray::find_main_window();
         if main_hwnd != 0 {
             crate::tray::set_main_window(main_hwnd);
@@ -233,10 +232,6 @@ impl Host {
         // sans interrompre les sorties audio déjà actives.
         core.request_devices(true, false);
         core.request_apps();
-        Self::assemble(core, main_hwnd)
-    }
-
-    fn assemble(core: AppCore, main_hwnd: isize) -> Self {
         let now = Instant::now();
         Self {
             runtime: Some(Runtime::new(theme())),
@@ -246,12 +241,14 @@ impl Host {
             clipboard: arboard::Clipboard::new().ok(),
             last_frame: now,
             last_tick: now - Duration::from_secs(1),
+            opened_at: now,
             animating: false,
             exposed: true,
             error: None,
             smooth_peaks: HashMap::new(),
             manual_exe_input: String::new(),
             new_cable_name: String::new(),
+            new_switch_pattern: String::new(),
             alias_edits: HashMap::new(),
             new_profile_name: String::new(),
             profile_menu_open: false,
@@ -259,16 +256,39 @@ impl Host {
             show_diagnostics: false,
             update_state: UpdateCheckState::Idle,
             update_rx: None,
-            hidden: false,
+            hide_requested: false,
             quit_requested: false,
             main_hwnd,
         }
     }
 
-    fn shutdown_core(&mut self) {
-        if !self.core.shutdown_done {
-            self.core.shutdown();
+    fn hide_to_tray(&mut self, events: &ActiveEventLoop) {
+        if self.hide_requested {
+            return;
         }
+        if let Some((window, _)) = self.window.as_ref() {
+            if window.is_minimized() != Some(true) {
+                let (size, pos) = window_logical_geometry(window);
+                if size.is_some() {
+                    self.core.window_size = size;
+                }
+                if pos.is_some() {
+                    self.core.window_pos = pos;
+                }
+            }
+        }
+        self.core.save_if_dirty();
+        self.hide_requested = true;
+        // Détruit intégralement la fenêtre, la surface softbuffer, le Runtime peak-rust
+        // (canvas + cache de glyphes) et le presse-papiers pour libérer la RAM.
+        self.window = None;
+        self.runtime = None;
+        self.clipboard = None;
+        self.main_hwnd = 0;
+        crate::tray::set_main_window(0);
+        self.core.virtual_cables.set_main_window(0);
+        logger::info("Fenêtre détruite (mode arrière-plan tray, RAM libérée).");
+        events.exit();
     }
 
     fn open(&mut self, events: &ActiveEventLoop) -> Result<(), Box<dyn Error>> {
@@ -319,12 +339,14 @@ impl Host {
                 self.main_hwnd = hwnd;
                 crate::tray::set_main_window(hwnd);
                 self.core.virtual_cables.set_main_window(hwnd);
+                crate::tray::focus_window(hwnd);
             }
         }
 
         window.request_redraw();
         self.window = Some((window, surface));
         self.exposed = true;
+        self.opened_at = Instant::now();
         Ok(())
     }
 
@@ -833,6 +855,45 @@ impl Host {
         self.master_card(ui);
         self.isolation_card(ui);
 
+        if let Some(sw) = self.core.active_switch.clone() {
+            let mut suspend = false;
+            ui.keyed("active_switch_card", |ui| {
+                ui.card(|ui| {
+                    let w = ui.available_width();
+                    let cw = small_chip_w("Revenir");
+                    let tw = (w - 10.0 - 8.0 - cw - 8.0).max(50.0);
+                    ui.row(|ui| {
+                        dot(ui, 10.0, ACCENT);
+                        let _ = text_fixed(
+                            ui,
+                            tw,
+                            "Bascule active",
+                            11.5,
+                            Weight::Semibold,
+                            lighten(ACCENT, 0.25),
+                        );
+                        push_right(ui, cw);
+                        if small_chip(ui, "Revenir", false, ACCENT).clicked {
+                            suspend = true;
+                        }
+                    });
+                    text(
+                        ui,
+                        &format!(
+                            "Son redirigé vers « {} » (retour auto dès déconnexion).",
+                            sw.device_name
+                        ),
+                        10.5,
+                        Weight::Regular,
+                        MUTED,
+                    );
+                })
+            });
+            if suspend {
+                self.core.suspend_active_switch(false);
+            }
+        }
+
         // Navigation principale : Sources & Applis
         let is_sources = matches!(self.core.view, ActiveView::Sources);
         let src_routes = self.core.engine.routes().len();
@@ -1004,7 +1065,13 @@ impl Host {
                             &val_txt,
                             10.5,
                             Weight::Medium,
-                            if muted { WARN } else { MUTED },
+                            if muted {
+                                WARN
+                            } else if gain > 1.005 {
+                                if ctl.limiter() { ACCENT } else { WARN }
+                            } else {
+                                MUTED
+                            },
                         );
                     });
 
@@ -1878,6 +1945,9 @@ impl Host {
             })
         });
 
+        // --- Bascule automatique (Device Switcher)
+        self.device_switcher_card(ui);
+
         // --- Câbles virtuels intégrés
         self.virtual_cables_card(ui);
 
@@ -1915,6 +1985,234 @@ impl Host {
                 }
             })
         });
+    }
+
+    fn device_switcher_card(&mut self, ui: &mut Ui) {
+        let mut add_rule: Option<(String, Option<String>, Option<String>)> = None;
+        let mut remove_id: Option<String> = None;
+        let mut toggle_id: Option<String> = None;
+        let mut move_rule: Option<(String, isize)> = None;
+        let mut cycle_profile_id: Option<String> = None;
+        let mut toggle_global = false;
+
+        ui.keyed("switcher_card", |ui| {
+            ui.card(|ui| {
+                let w = ui.available_width();
+                ui.row(|ui| {
+                    let tw = (w - 46.0 - 8.0).max(80.0);
+                    let _ = text_fixed(
+                        ui,
+                        tw,
+                        "BASCULE AUTOMATIQUE (DEVICE SWITCHER)",
+                        10.5,
+                        Weight::Semibold,
+                        DIM,
+                    );
+                    push_right(ui, 46.0);
+                    if compact_toggle(ui, self.core.device_switcher_enabled).is_some() {
+                        toggle_global = true;
+                    }
+                });
+                text(
+                    ui,
+                    "Lorsqu'un appareil correspondant se connecte (ex. casque Nothing), le son bascule uniquement sur lui puis revient aux sorties précédentes à sa déconnexion. Les profils Bluetooth Stéréo (A2DP) sont privilégiés automatiquement.",
+                    11.0,
+                    Weight::Regular,
+                    DIM,
+                );
+
+                let mut submitted = false;
+                ui.row(|ui| {
+                    let _ = text_fixed(ui, 82.0, "Mot-clé :", 11.0, Weight::Regular, MUTED);
+                    let resp = TextField::new(&mut self.new_switch_pattern)
+                        .placeholder("ex. Nothing, Sony, AirPods…")
+                        .width(200.0)
+                        .show(ui);
+                    if resp.clicked {
+                        submitted = true;
+                    }
+                    if small_chip(ui, "+ Ajouter", true, ACCENT).clicked {
+                        submitted = true;
+                    }
+                });
+                if submitted && !self.new_switch_pattern.trim().is_empty() {
+                    let pat = self.new_switch_pattern.trim().to_string();
+                    add_rule = Some((pat, None, None));
+                    self.new_switch_pattern.clear();
+                }
+
+                // Ajout rapide 1-clic depuis les sorties physiques actuellement connectées.
+                let phys_devs: Vec<DeviceInfo> = self
+                    .core
+                    .render
+                    .iter()
+                    .filter(|d| !d.is_virtual)
+                    .cloned()
+                    .collect();
+                if !phys_devs.is_empty() {
+                    ui.wrap(|ui| {
+                        let _ = text_fixed(ui, 76.0, "Rapide :", 10.5, Weight::Regular, DIM);
+                        for dev in &phys_devs {
+                            let short = dev.short_name();
+                            let lbl = ellipsize(&format!("+ {short}"), 11.0, Weight::Medium, 170.0)
+                                .into_owned();
+                            if small_chip(ui, &lbl, false, MUTED).clicked {
+                                add_rule = Some((
+                                    short.clone(),
+                                    Some(dev.id.clone()),
+                                    Some(short),
+                                ));
+                            }
+                        }
+                    });
+                }
+
+                let rules = self.core.switch_rules.clone();
+                if rules.is_empty() {
+                    text(
+                        ui,
+                        "Aucune règle définie. Ajoutez « Nothing » pour rediriger automatiquement tout le son vers votre casque dès qu'il se connecte.",
+                        11.0,
+                        Weight::Regular,
+                        DIM,
+                    );
+                } else {
+                    let n_rules = rules.len();
+                    for (idx, rule) in rules.iter().enumerate() {
+                        let matched = match_device_for_rule(rule, &self.core.render);
+                        let is_active = self
+                            .core
+                            .active_switch
+                            .as_ref()
+                            .is_some_and(|s| s.rule_id == rule.id);
+                        let suppressed = self.core.is_rule_suppressed(&rule.id);
+                        let (status_lbl, status_col) = if !rule.enabled {
+                            ("off", DIM)
+                        } else if is_active {
+                            ("actif", OK)
+                        } else if suppressed {
+                            ("suspendu", WARN)
+                        } else if matched.is_some() {
+                            ("connecté", ACCENT)
+                        } else {
+                            ("en attente", DIM)
+                        };
+                        let mode_lbl = rule
+                            .profile
+                            .as_deref()
+                            .map(|p| format!("Profil : {p}"))
+                            .unwrap_or_else(|| "Son seul".to_string());
+                        let mode_short =
+                            ellipsize(&mode_lbl, 11.0, Weight::Medium, 120.0).into_owned();
+                        let rank_txt = format!("#{}", idx + 1);
+
+                        ui.keyed(("sw_rule", rule.id.as_str()), |ui| {
+                            panel_row(
+                                ui,
+                                40.0,
+                                if is_active { alpha(OK, 20) } else { CARD_HI },
+                                if is_active { alpha(OK, 130) } else { BORDER },
+                                9.0,
+                                10.0,
+                                |ui| {
+                                    let iw = ui.available_width();
+                                    let bw = badge_w(status_lbl);
+                                    let mw = small_chip_w(&mode_short);
+                                    let n_btns = 1
+                                        + usize::from(idx > 0)
+                                        + usize::from(idx + 1 < n_rules);
+                                    let btns_w =
+                                        n_btns as f32 * 26.0 + (n_btns - 1) as f32 * 8.0;
+                                    let right_w = bw + 8.0 + mw + 8.0 + btns_w;
+                                    let label_w =
+                                        (iw - 46.0 - 24.0 - 16.0 - right_w - 8.0).max(50.0);
+                                    if compact_toggle(ui, rule.enabled).is_some() {
+                                        toggle_id = Some(rule.id.clone());
+                                    }
+                                    let _ = text_fixed(
+                                        ui,
+                                        24.0,
+                                        &rank_txt,
+                                        10.5,
+                                        Weight::Semibold,
+                                        DIM,
+                                    );
+                                    let title = if rule.match_text.eq_ignore_ascii_case(&rule.name)
+                                    {
+                                        rule.name.clone()
+                                    } else {
+                                        format!("{} ({})", rule.name, rule.match_text)
+                                    };
+                                    let _ = text_fixed(
+                                        ui,
+                                        label_w,
+                                        &title,
+                                        12.0,
+                                        Weight::Medium,
+                                        if rule.enabled { TEXT } else { DIM },
+                                    );
+                                    push_right(ui, right_w);
+                                    let _ = badge(ui, status_lbl, status_col);
+                                    let mr = small_chip(
+                                        ui,
+                                        &mode_short,
+                                        rule.profile.is_some(),
+                                        ACCENT,
+                                    );
+                                    ui.tooltip(
+                                        &mr,
+                                        "Cliquez pour basculer entre « Son seul » et un profil enregistré.",
+                                    );
+                                    if mr.clicked {
+                                        cycle_profile_id = Some(rule.id.clone());
+                                    }
+                                    if idx > 0 {
+                                        let r = icon_button(ui, "^", DIM);
+                                        ui.tooltip(&r, "Monter la priorité");
+                                        if r.clicked {
+                                            move_rule = Some((rule.id.clone(), -1));
+                                        }
+                                    }
+                                    if idx + 1 < n_rules {
+                                        let r = icon_button(ui, "v", DIM);
+                                        ui.tooltip(&r, "Descendre la priorité");
+                                        if r.clicked {
+                                            move_rule = Some((rule.id.clone(), 1));
+                                        }
+                                    }
+                                    let r = icon_button(ui, "×", DANGER);
+                                    ui.tooltip(&r, "Supprimer cette règle");
+                                    if r.clicked {
+                                        remove_id = Some(rule.id.clone());
+                                    }
+                                },
+                            )
+                        });
+                    }
+                }
+            })
+        });
+
+        if toggle_global {
+            self.core.device_switcher_enabled = !self.core.device_switcher_enabled;
+            self.core.evaluate_device_switcher(false);
+            self.core.save_if_dirty();
+        }
+        if let Some((pat, did, name)) = add_rule {
+            self.core.add_switch_rule(pat, did, name);
+        }
+        if let Some(id) = toggle_id {
+            self.core.toggle_switch_rule(&id);
+        }
+        if let Some((id, delta)) = move_rule {
+            self.core.move_switch_rule(&id, delta);
+        }
+        if let Some(id) = cycle_profile_id {
+            self.core.cycle_switch_rule_profile(&id);
+        }
+        if let Some(id) = remove_id {
+            self.core.remove_switch_rule(&id);
+        }
     }
 
     fn virtual_cables_card(&mut self, ui: &mut Ui) {
@@ -2440,27 +2738,58 @@ impl Host {
         // Volume & balance.
         ui.keyed(("vol_card", id), |ui| {
             ui.card(|ui| {
-                section_label(ui, "Volume & balance");
+                let w = ui.available_width();
                 let gain = ctl.gain();
                 let muted = ctl.mute();
+                let is_boosted = gain > 1.0005;
+                let not_unity = (gain - 1.0).abs() > 0.005;
+                ui.row(|ui| {
+                    let rw = if not_unity { small_chip_w("0 dB") } else { 0.0 };
+                    let _ = text_fixed(
+                        ui,
+                        (w - rw - 8.0).max(80.0),
+                        "VOLUME & BALANCE",
+                        10.5,
+                        Weight::Semibold,
+                        DIM,
+                    );
+                    if not_unity {
+                        push_right(ui, rw);
+                        if small_chip(ui, "0 dB", false, ACCENT).clicked {
+                            ctl.set_gain(1.0);
+                        }
+                    }
+                });
                 let big = if muted {
                     "−∞ dB".to_string()
                 } else {
                     fmt_gain(gain)
                 };
-                let pct = format!("{:.0} % · courbe perceptive", gain * 100.0);
+                let pct = if is_boosted {
+                    format!("Boost · {:.0} % lin.", output_slider_to_gain(gain) * 100.0)
+                } else {
+                    format!("{:.0} % · courbe perceptive", gain * 100.0)
+                };
                 ui.row(|ui| {
                     let _ = text_fixed(
                         ui,
-                        100.0,
+                        116.0,
                         &big,
                         22.0,
                         Weight::Semibold,
-                        if muted { DIM } else { TEXT },
+                        if muted {
+                            DIM
+                        } else if is_boosted {
+                            lighten(ACCENT, 0.25)
+                        } else {
+                            TEXT
+                        },
                     );
-                    let _ = text_fixed(ui, 220.0, &pct, 11.0, Weight::Regular, MUTED);
+                    let _ = text_fixed(ui, 200.0, &pct, 11.0, Weight::Regular, MUTED);
+                    if is_boosted && !ctl.limiter() {
+                        let _ = badge(ui, "Limiteur recommandé", WARN);
+                    }
                 });
-                let w = ui.available_width();
                 let mut g = gain;
                 let _ = Slider::new(&mut g, 0.0..=MAX_GAIN).width(w).show(ui);
                 if (g - gain).abs() > 1e-6 {
@@ -2515,13 +2844,16 @@ impl Host {
                     }
                     let _ = text_fixed(ui, 26.0, "EQ", 12.0, Weight::Semibold, TEXT);
                     for preset in EqPreset::ALL {
-                        if small_chip(ui, preset.label(), false, accent).clicked {
-                            let mut bands = ctl.bands();
-                            for (i, g) in preset.gains().into_iter().enumerate() {
-                                bands[i].gain_db = g;
-                            }
-                            ctl.set_bands(bands);
+                        let r = small_chip(ui, preset.label(), false, accent);
+                        ui.tooltip(&r, preset.description());
+                        if r.clicked {
+                            ctl.set_bands(preset.bands());
                             ctl.set_eq_enabled(true);
+                            if let Some((on, hz, slope)) = preset.hpf_override() {
+                                ctl.set_hpf_enabled(on);
+                                ctl.set_hpf_hz(hz);
+                                ctl.set_hpf_slope(slope);
+                            }
                         }
                     }
                 });
@@ -2685,6 +3017,119 @@ impl Host {
                         );
                     });
                 });
+
+                // Anti-résonance / anti-vibration (barre de son).
+                ui.divider();
+                let notch_on = ctl.notch_enabled();
+                let sweeping = ctl.test_signal() == TestSignal::ResonanceSweep;
+                ui.keyed("notch_hdr", |ui| {
+                    ui.wrap(|ui| {
+                        let _ = text_fixed(
+                            ui,
+                            110.0,
+                            "Anti-résonance",
+                            12.0,
+                            Weight::Semibold,
+                            if notch_on { lighten(DANGER, 0.2) } else { MUTED },
+                        );
+                        if let Some(v) = compact_toggle(ui, notch_on) {
+                            ctl.set_notch_enabled(v);
+                        }
+                        let sr = small_chip(
+                            ui,
+                            if sweeping { "Arrêter le balayage" } else { "Balayer (sinus)" },
+                            sweeping,
+                            if sweeping { DANGER } else { OK },
+                        );
+                        ui.tooltip(
+                            &sr,
+                            "Joue un sinus doux à la fréquence du filtre pour trouver exactement la zone qui fait vibrer votre barre de son.",
+                        );
+                        if sr.clicked {
+                            ctl.set_test_signal(if sweeping {
+                                TestSignal::Off
+                            } else {
+                                TestSignal::ResonanceSweep
+                            });
+                        }
+                    });
+                });
+                text(
+                    ui,
+                    "Désactivez le filtre pendant le balayage pour entendre la fréquence qui fait vibrer la barre de son, puis réactivez-le pour la couper chirurgicalement.",
+                    10.5,
+                    Weight::Regular,
+                    DIM,
+                );
+                if notch_on || sweeping {
+                    let nw = ui.available_width();
+                    let nl_w = 100.0;
+                    let nv_w = 68.0;
+                    let ns_w = (nw - nl_w - nv_w - 16.0).max(80.0);
+                    ui.keyed("notch_freq", |ui| {
+                        ui.row(|ui| {
+                            let _ = text_fixed(ui, nl_w, "Fréquence", 11.0, Weight::Regular, MUTED);
+                            let cur = ctl.notch_hz();
+                            let mut hz = cur;
+                            let _ = slider_log(ui, &mut hz, NOTCH_MIN_HZ, NOTCH_MAX_HZ, ns_w);
+                            if (hz - cur).abs() > 0.2 {
+                                ctl.set_notch_hz(hz);
+                            }
+                            let _ = text_right(
+                                ui,
+                                nv_w,
+                                &fmt_hz(ctl.notch_hz()),
+                                11.0,
+                                Weight::Medium,
+                                TEXT,
+                            );
+                        });
+                    });
+                    ui.keyed("notch_db", |ui| {
+                        ui.row(|ui| {
+                            let _ = text_fixed(ui, nl_w, "Atténuation", 11.0, Weight::Regular, MUTED);
+                            let cur = ctl.notch_gain_db();
+                            let mut db = cur;
+                            let _ = Slider::new(&mut db, NOTCH_MIN_DB..=NOTCH_MAX_DB)
+                                .width(ns_w)
+                                .show(ui);
+                            if (db - cur).abs() > 0.05 {
+                                ctl.set_notch_gain_db(db);
+                            }
+                            let _ = text_right(
+                                ui,
+                                nv_w,
+                                &fmt_db(ctl.notch_gain_db()),
+                                11.0,
+                                Weight::Medium,
+                                lighten(DANGER, 0.2),
+                            );
+                        });
+                    });
+                    ui.keyed("notch_q", |ui| {
+                        ui.row(|ui| {
+                            let rect = text_fixed(ui, nl_w, "Précision Q", 11.0, Weight::Regular, MUTED);
+                            let id_t = ui.id();
+                            let tr = ui.sense(id_t, rect);
+                            ui.tooltip(
+                                &tr,
+                                "Un Q élevé (8–20) coupe une bande très étroite sans affecter les basses voisines.",
+                            );
+                            let cur = ctl.notch_q();
+                            let mut q = cur;
+                            let _ = Slider::new(&mut q, NOTCH_MIN_Q..=NOTCH_MAX_Q)
+                                .width(ns_w)
+                                .show(ui);
+                            if (q - cur).abs() > 0.05 {
+                                ctl.set_notch_q(q);
+                            }
+                            let q_txt = format!("Q {:.1}", ctl.notch_q()).replace('.', ",");
+                            let _ = text_right(ui, nv_w, &q_txt, 11.0, Weight::Medium, MUTED);
+                        });
+                    });
+                }
+
+                ui.divider();
 
                 // Décalage temporel.
                 let delay_w = (w - 152.0 - 64.0 - 16.0).max(80.0);
@@ -2869,11 +3314,13 @@ impl Host {
     }
 }
 
-impl Host {
+impl<'a> Host<'a> {
     fn tick(&mut self, events: &ActiveEventLoop) {
         if self.quit_requested {
-            self.shutdown_core();
             events.exit();
+            return;
+        }
+        if self.hide_requested {
             return;
         }
 
@@ -2884,13 +3331,10 @@ impl Host {
                 actions.push(a);
             }
         }
-        let mut shown_now = false;
         for action in actions {
             match action {
                 TrayAction::Show => {
-                    shown_now = true;
-                    self.hidden = false;
-                    crate::tray::show_in_taskbar(self.main_hwnd);
+                    crate::tray::focus_window(self.main_hwnd);
                     if let Some((window, _)) = &self.window {
                         window.set_minimized(false);
                         window.focus_window();
@@ -2903,6 +3347,9 @@ impl Host {
                 TrayAction::ToggleIsolation => {
                     self.core.toggle_isolation(false);
                 }
+                TrayAction::SuspendSwitch => {
+                    self.core.suspend_active_switch(false);
+                }
                 TrayAction::SelectProfile(name) => {
                     self.core.apply_profile_by_name(&name, false);
                     self.smooth_peaks.clear();
@@ -2914,7 +3361,6 @@ impl Host {
             }
         }
         if self.quit_requested {
-            self.shutdown_core();
             events.exit();
             return;
         }
@@ -2927,8 +3373,8 @@ impl Host {
             }
         }
 
-        if !self.hidden {
-            if let Some((window, _)) = self.window.as_ref() {
+        if let Some((window, _)) = self.window.as_ref() {
+            if window.is_minimized() != Some(true) {
                 let (size, pos) = window_logical_geometry(window);
                 if size.is_some() {
                     self.core.window_size = size;
@@ -2938,30 +3384,16 @@ impl Host {
                 }
             }
         }
-        self.core.poll_background_events(false, self.hidden);
-        if self.hidden {
-            self.core.drain_apps();
-            self.core.autosave_settings();
-            if self.core.pending_restore.is_none()
-                && self.core.engine.has_individual_app_routes()
-                && !self.core.apps_refreshing
-                && self.core.apps_last_poll.elapsed() >= Duration::from_millis(2500)
-            {
-                self.core.request_apps();
-            }
-        } else {
-            self.core.drain_apps();
-            if !self.core.apps_refreshing
-                && self.core.apps_last_poll.elapsed() >= APPS_POLL_INTERVAL
-            {
-                self.core.request_apps();
-            }
-            self.core.autosave_settings();
+        self.core.poll_background_events(false, false);
+        self.core.drain_apps();
+        if !self.core.apps_refreshing
+            && self.core.apps_last_poll.elapsed() >= APPS_POLL_INTERVAL
+        {
+            self.core.request_apps();
         }
-        if !self.hidden {
-            if let Some((window, _)) = &self.window {
-                window.request_redraw();
-            }
+        self.core.autosave_settings();
+        if let Some((window, _)) = &self.window {
+            window.request_redraw();
         }
 
         if self.main_hwnd == 0 {
@@ -2973,39 +3405,35 @@ impl Host {
             }
         }
 
-        // Réduction / restauration par la barre des tâches.
-        let minimized = self
-            .window
-            .as_ref()
-            .and_then(|(window, _)| window.is_minimized());
-        if self.hidden && minimized == Some(false) {
-            self.hidden = false;
-            crate::tray::show_in_taskbar(self.main_hwnd);
-        } else if !self.hidden && minimized == Some(true) && !shown_now {
-            self.hidden = true;
-            crate::tray::hide_from_taskbar(self.main_hwnd);
-            self.core.save_if_dirty();
+        // Réduction dans la barre des tâches -> détruit la fenêtre pour libérer la RAM.
+        if self.opened_at.elapsed() >= Duration::from_millis(350) {
+            let minimized = self
+                .window
+                .as_ref()
+                .and_then(|(window, _)| window.is_minimized());
+            if minimized == Some(true) {
+                self.hide_to_tray(events);
+            }
         }
     }
 
     fn about_to_wait_impl(&mut self, events: &ActiveEventLoop) {
-        if self.quit_requested {
-            self.shutdown_core();
+        if self.quit_requested || self.hide_requested {
             events.exit();
             return;
         }
-        let interval = if self.hidden {
-            Duration::from_millis(200)
-        } else {
-            Duration::from_millis(40)
-        };
+        let interval = Duration::from_millis(40);
         let now = Instant::now();
         if now >= self.last_tick + interval {
             self.tick(events);
             self.last_tick = Instant::now();
         }
+        if self.quit_requested || self.hide_requested {
+            events.exit();
+            return;
+        }
         let next_tick = self.last_tick + interval;
-        if self.animating && !self.hidden {
+        if self.animating {
             let next_frame = self.last_frame + FRAME;
             let wake = next_tick.min(next_frame);
             if Instant::now() >= wake {
@@ -3022,8 +3450,12 @@ impl Host {
     }
 }
 
-impl ApplicationHandler<UserEvent> for Host {
+impl ApplicationHandler<UserEvent> for Host<'_> {
     fn resumed(&mut self, events: &ActiveEventLoop) {
+        if self.hide_requested || self.quit_requested {
+            events.exit();
+            return;
+        }
         if self.window.is_none() {
             if let Err(e) = self.open(events) {
                 self.error = Some(e);
@@ -3041,13 +3473,9 @@ impl ApplicationHandler<UserEvent> for Host {
             .map_or(1.0, |(w, _)| w.scale_factor() as f32);
         match event {
             WindowEvent::CloseRequested => {
-                // Le bouton fermer réduit dans la zone de notification : le moteur
-                // audio et l'isolation restent actifs.
-                if !self.hidden {
-                    self.hidden = true;
-                    crate::tray::minimize_window(self.main_hwnd);
-                    self.core.save_if_dirty();
-                }
+                // Le bouton fermer détruit l'UI et laisse le moteur audio tourner
+                // en tâche de fond dans le tray (RAM minimale).
+                self.hide_to_tray(events);
             }
             WindowEvent::RedrawRequested => {
                 if let Err(e) = self.redraw() {
@@ -3123,44 +3551,59 @@ impl ApplicationHandler<UserEvent> for Host {
     }
 
     fn exiting(&mut self, _events: &ActiveEventLoop) {
-        self.shutdown_core();
+        // L'arrêt propre de `core` est géré par la boucle principale `ui::run`.
     }
 }
 
-impl Drop for Host {
-    fn drop(&mut self) {
-        self.shutdown_core();
-    }
-}
-
-/// Lance l'interface graphique. Avec `start_minimized`, le moteur démarre sans
-/// fenêtre (quelques dizaines de ms, ~0 % CPU) puis la fenêtre est créée à la
-/// demande depuis le tray, sans coupure audio.
+/// Lance l'interface graphique. Lorsque la fenêtre est fermée ou réduite dans
+/// la zone de notification, elle est entièrement détruite (fenêtre Win32,
+/// surface `softbuffer`, canvas `peak-rust`) afin de libérer la RAM, tandis
+/// que le moteur audio et les câbles virtuels continuent sans coupure.
 pub fn run(start_minimized: bool) -> Result<(), Box<dyn Error>> {
-    let mut saved = match Settings::load() {
+    let saved = match Settings::load() {
         Ok(s) => s,
         Err(e) => {
             logger::error(format!("Chargement des réglages : {e}"));
             None
         }
     };
-    let existing = if start_minimized {
-        match run_headless(saved.take()) {
-            HeadlessExit::Quit => return Ok(()),
-            HeadlessExit::OpenUi(core) => Some(*core),
+    let mut core = AppCore::new(saved, WakeSignal::new(), 0, start_minimized);
+    let mut event_loop: Option<EventLoop<UserEvent>> = None;
+    let mut show_ui = !start_minimized;
+
+    loop {
+        if !show_ui {
+            if matches!(run_headless_loop(&mut core), HeadlessExit::Quit) {
+                core.shutdown();
+                return Ok(());
+            }
         }
-    } else {
-        None
-    };
-    let events = EventLoop::<UserEvent>::with_user_event().build()?;
-    let proxy = events.create_proxy();
-    let mut host = match existing {
-        Some(core) => Host::from_core(core, proxy),
-        None => Host::new(saved, proxy),
-    };
-    events.run_app(&mut host)?;
-    match host.error.take() {
-        Some(e) => Err(e),
-        None => Ok(()),
+
+        let el = match &mut event_loop {
+            Some(el) => el,
+            None => {
+                let created = EventLoop::<UserEvent>::with_user_event().build()?;
+                event_loop.insert(created)
+            }
+        };
+        let proxy = el.create_proxy();
+        let (hide_requested, quit_requested, err) = {
+            let mut host = Host::from_core(&mut core, proxy);
+            el.run_app_on_demand(&mut host)?;
+            (host.hide_requested, host.quit_requested, host.error.take())
+        };
+        // `host` est détruit ici : toute la mémoire UI est libérée avant le trim.
+        trim_process_working_set();
+
+        if let Some(e) = err {
+            core.shutdown();
+            return Err(e);
+        }
+        if hide_requested && !quit_requested {
+            show_ui = false;
+            continue;
+        }
+        core.shutdown();
+        return Ok(());
     }
 }

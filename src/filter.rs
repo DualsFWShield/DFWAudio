@@ -17,6 +17,15 @@ pub const EQ_MIN_HZ: f32 = 20.0;
 pub const EQ_MAX_HZ: f32 = 20_000.0;
 pub const EQ_MIN_Q: f32 = 0.25;
 pub const EQ_MAX_Q: f32 = 10.0;
+pub const NOTCH_MIN_HZ: f32 = 30.0;
+pub const NOTCH_MAX_HZ: f32 = 1_500.0;
+pub const NOTCH_MIN_DB: f32 = -24.0;
+pub const NOTCH_MAX_DB: f32 = 0.0;
+pub const NOTCH_MIN_Q: f32 = 1.0;
+pub const NOTCH_MAX_Q: f32 = 20.0;
+pub const DEFAULT_NOTCH_HZ: f32 = 140.0;
+pub const DEFAULT_NOTCH_DB: f32 = -12.0;
+pub const DEFAULT_NOTCH_Q: f32 = 8.0;
 pub const FILTER_Q: f32 = 0.707_106_77;
 pub const EQ_BANDS: usize = 5;
 
@@ -120,42 +129,201 @@ pub fn default_eq_bands() -> [EqBand; EQ_BANDS] {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EqPreset {
     Flat,
-    Subwoofer,
-    VoiceClarity,
     BassBoost,
-    Night,
+    SubBass,
+    Soundbar,
+    AntiVibration,
+    Subwoofer,
+    GamingFps,
     Cinema,
+    VoiceClarity,
+    HiFi,
+    Rock,
+    PopElectro,
+    Loudness,
+    Night,
+    AntiFatigue,
 }
 
 impl EqPreset {
-    pub const ALL: [EqPreset; 6] = [
+    pub const ALL: [EqPreset; 15] = [
         EqPreset::Flat,
-        EqPreset::Subwoofer,
-        EqPreset::VoiceClarity,
         EqPreset::BassBoost,
-        EqPreset::Night,
+        EqPreset::SubBass,
+        EqPreset::Soundbar,
+        EqPreset::AntiVibration,
+        EqPreset::Subwoofer,
+        EqPreset::GamingFps,
         EqPreset::Cinema,
+        EqPreset::VoiceClarity,
+        EqPreset::HiFi,
+        EqPreset::Rock,
+        EqPreset::PopElectro,
+        EqPreset::Loudness,
+        EqPreset::Night,
+        EqPreset::AntiFatigue,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
             EqPreset::Flat => "À plat",
+            EqPreset::BassBoost => "Bass Booster",
+            EqPreset::SubBass => "Basses profondes",
+            EqPreset::Soundbar => "Barre de son",
+            EqPreset::AntiVibration => "Anti-vibration",
             EqPreset::Subwoofer => "Caisson",
-            EqPreset::VoiceClarity => "Voix claire",
-            EqPreset::BassBoost => "Basses",
-            EqPreset::Night => "Nuit",
+            EqPreset::GamingFps => "Gaming / FPS",
             EqPreset::Cinema => "Cinéma",
+            EqPreset::VoiceClarity => "Voix / Podcast",
+            EqPreset::HiFi => "Hi-Fi / Studio",
+            EqPreset::Rock => "Rock",
+            EqPreset::PopElectro => "Pop / Électro",
+            EqPreset::Loudness => "Loudness",
+            EqPreset::Night => "Nuit",
+            EqPreset::AntiFatigue => "Anti-fatigue",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            EqPreset::Flat => "Neutralise les 5 bandes d'égalisation (0 dB).",
+            EqPreset::BassBoost => "Renforce les basses et le punch sans écraser les voix.",
+            EqPreset::SubBass => "Met l'accent sur l'infra-grave (55–180 Hz) avec douceur en haut.",
+            EqPreset::Soundbar => "Optimise une barre de son : coupe le boum sous 55 Hz et clarifie les dialogues.",
+            EqPreset::AntiVibration => "Réduit fortement les vibrations/résonances de meuble et châssis (HPF 68 Hz + creux 175 Hz).",
+            EqPreset::Subwoofer => "Courbe dédiée caisson de basses (filtrage aigu et renfort grave).",
+            EqPreset::GamingFps => "Allège le grave boomy et met en avant pas, rechargements et spatialisation.",
+            EqPreset::Cinema => "Grave ample et dialogues/effets brillants façon salle de cinéma.",
+            EqPreset::VoiceClarity => "Éclaircit voix, podcasts et appels Discord en nettoyant le bas-médium.",
+            EqPreset::HiFi => "Correction musicale subtile, transparente et équilibrée.",
+            EqPreset::Rock => "Plus de corps sur la basse/grosse caisse et de présence sur les guitares.",
+            EqPreset::PopElectro => "Courbe en V moderne : grave percutant et aigus cristallins.",
+            EqPreset::Loudness => "Compense la perte physiologique de grave/aigu à faible volume.",
+            EqPreset::Night => "Coupe les basses envahissantes et adoucit les pics pour écouter tard.",
+            EqPreset::AntiFatigue => "Adoucit les hauts-médiums agressifs (2,5–10 kHz) pour de longues sessions.",
+        }
+    }
+
+    pub fn bands(self) -> [EqBand; EQ_BANDS] {
+        let mk = |f: f32, g: f32, q: f32| EqBand {
+            freq_hz: f,
+            gain_db: g,
+            q,
+        };
+        match self {
+            EqPreset::Flat => default_eq_bands(),
+            EqPreset::BassBoost => [
+                mk(85.0, 5.5, FILTER_Q),
+                mk(180.0, 3.0, 1.1),
+                mk(1_000.0, 0.0, 1.0),
+                mk(3_800.0, -0.5, 1.0),
+                mk(10_000.0, 1.0, FILTER_Q),
+            ],
+            EqPreset::SubBass => [
+                mk(60.0, 7.5, FILTER_Q),
+                mk(130.0, 3.5, 1.4),
+                mk(900.0, -0.5, 1.0),
+                mk(3_500.0, 0.5, 1.0),
+                mk(9_500.0, 1.5, FILTER_Q),
+            ],
+            EqPreset::Soundbar => [
+                mk(85.0, 1.5, FILTER_Q),
+                mk(200.0, -2.5, 1.8),
+                mk(1_200.0, 1.0, 1.2),
+                mk(3_800.0, 2.5, 1.1),
+                mk(10_000.0, 1.5, FILTER_Q),
+            ],
+            EqPreset::AntiVibration => [
+                mk(95.0, -1.5, FILTER_Q),
+                mk(175.0, -4.0, 2.2),
+                mk(1_000.0, 0.5, 1.0),
+                mk(3_500.0, 2.0, 1.2),
+                mk(10_000.0, 0.5, FILTER_Q),
+            ],
+            EqPreset::Subwoofer => [
+                mk(65.0, 4.0, FILTER_Q),
+                mk(180.0, 0.0, 1.2),
+                mk(800.0, -3.5, 1.0),
+                mk(3_000.0, -6.0, 1.0),
+                mk(9_000.0, -6.0, FILTER_Q),
+            ],
+            EqPreset::GamingFps => [
+                mk(80.0, -3.0, FILTER_Q),
+                mk(220.0, -1.5, 1.4),
+                mk(1_600.0, 2.5, 1.2),
+                mk(4_200.0, 4.5, 1.3),
+                mk(10_000.0, 2.0, FILTER_Q),
+            ],
+            EqPreset::Cinema => [
+                mk(75.0, 4.5, FILTER_Q),
+                mk(220.0, 1.5, 1.1),
+                mk(1_000.0, -0.5, 1.0),
+                mk(3_600.0, 2.5, 1.1),
+                mk(10_500.0, 3.0, FILTER_Q),
+            ],
+            EqPreset::VoiceClarity => [
+                mk(90.0, -4.0, FILTER_Q),
+                mk(240.0, -1.5, 1.3),
+                mk(1_400.0, 2.5, 1.2),
+                mk(3_500.0, 4.0, 1.3),
+                mk(9_500.0, 1.5, FILTER_Q),
+            ],
+            EqPreset::HiFi => [
+                mk(75.0, 1.5, FILTER_Q),
+                mk(240.0, -0.5, 1.2),
+                mk(1_000.0, 0.0, 1.0),
+                mk(4_200.0, 1.0, 1.2),
+                mk(12_000.0, 1.5, FILTER_Q),
+            ],
+            EqPreset::Rock => [
+                mk(80.0, 3.5, FILTER_Q),
+                mk(240.0, 1.5, 1.1),
+                mk(1_000.0, -1.0, 1.2),
+                mk(3_800.0, 3.0, 1.1),
+                mk(10_000.0, 2.5, FILTER_Q),
+            ],
+            EqPreset::PopElectro => [
+                mk(75.0, 5.0, FILTER_Q),
+                mk(210.0, 1.0, 1.2),
+                mk(950.0, -1.5, 1.1),
+                mk(4_200.0, 2.5, 1.1),
+                mk(11_000.0, 4.0, FILTER_Q),
+            ],
+            EqPreset::Loudness => [
+                mk(80.0, 5.5, FILTER_Q),
+                mk(250.0, 1.5, 1.0),
+                mk(1_000.0, 0.0, 1.0),
+                mk(4_000.0, 1.5, 1.0),
+                mk(10_500.0, 4.0, FILTER_Q),
+            ],
+            EqPreset::Night => [
+                mk(85.0, -5.0, FILTER_Q),
+                mk(250.0, -1.5, 1.2),
+                mk(1_200.0, 2.5, 1.2),
+                mk(3_500.0, 2.0, 1.2),
+                mk(9_500.0, -3.0, FILTER_Q),
+            ],
+            EqPreset::AntiFatigue => [
+                mk(85.0, 1.5, FILTER_Q),
+                mk(280.0, 0.5, 1.0),
+                mk(1_200.0, -0.5, 1.0),
+                mk(3_200.0, -3.0, 1.3),
+                mk(9_000.0, -3.5, FILTER_Q),
+            ],
         }
     }
 
     pub fn gains(self) -> [f32; EQ_BANDS] {
+        let b = self.bands();
+        [b[0].gain_db, b[1].gain_db, b[2].gain_db, b[3].gain_db, b[4].gain_db]
+    }
+
+    /// Filtre passe-haut optionnel appliqué par les presets orientés barre de son.
+    pub fn hpf_override(self) -> Option<(bool, f32, FilterSlope)> {
         match self {
-            EqPreset::Flat => [0.0, 0.0, 0.0, 0.0, 0.0],
-            EqPreset::Subwoofer => [3.5, 0.0, -3.0, -6.0, -6.0],
-            EqPreset::VoiceClarity => [-3.0, -1.0, 2.0, 3.5, 1.5],
-            EqPreset::BassBoost => [5.0, 2.5, 0.0, -0.5, 0.5],
-            EqPreset::Night => [-4.5, -1.0, 2.5, 2.0, -2.5],
-            EqPreset::Cinema => [4.0, 1.5, 0.0, 2.5, 3.0],
+            EqPreset::Soundbar => Some((true, 55.0, FilterSlope::Db24)),
+            EqPreset::AntiVibration => Some((true, 68.0, FilterSlope::Db24)),
+            _ => None,
         }
     }
 }
@@ -169,6 +337,10 @@ pub struct ChainParams {
     pub lpf_on: bool,
     pub lpf_hz: f32,
     pub lpf_slope: FilterSlope,
+    pub notch_on: bool,
+    pub notch_hz: f32,
+    pub notch_gain_db: f32,
+    pub notch_q: f32,
     pub eq_on: bool,
     pub bands: [EqBand; EQ_BANDS],
 }
@@ -182,6 +354,10 @@ impl Default for ChainParams {
             lpf_on: false,
             lpf_hz: 16_000.0,
             lpf_slope: FilterSlope::Db12,
+            notch_on: false,
+            notch_hz: DEFAULT_NOTCH_HZ,
+            notch_gain_db: DEFAULT_NOTCH_DB,
+            notch_q: DEFAULT_NOTCH_Q,
             eq_on: true,
             bands: default_eq_bands(),
         }
@@ -326,13 +502,19 @@ fn band_coeffs(idx: usize, band: EqBand, sample_rate: f32) -> Coeffs {
 
 /// Coefficients de la chaîne complète, utiles pour tracer la courbe de réponse.
 pub fn chain_coeffs(p: &ChainParams, sample_rate: f32) -> Vec<Coeffs> {
-    let mut out = Vec::with_capacity(9);
+    let mut out = Vec::with_capacity(10);
     if p.hpf_on {
         let hp = highpass(p.hpf_hz.clamp(HPF_MIN_HZ, HPF_MAX_HZ), sample_rate, FILTER_Q);
         out.push(hp);
         if p.hpf_slope == FilterSlope::Db24 {
             out.push(hp);
         }
+    }
+    if p.notch_on && p.notch_gain_db < -0.01 {
+        let f = p.notch_hz.clamp(NOTCH_MIN_HZ, NOTCH_MAX_HZ);
+        let db = p.notch_gain_db.clamp(NOTCH_MIN_DB, NOTCH_MAX_DB);
+        let q = p.notch_q.clamp(NOTCH_MIN_Q, NOTCH_MAX_Q);
+        out.push(peaking(f, db, q, sample_rate));
     }
     if p.eq_on {
         for (i, &band) in p.bands.iter().enumerate() {
@@ -541,6 +723,7 @@ pub struct StereoChain {
     last: Option<ChainParams>,
     hpf1: Biquad,
     hpf2: Biquad,
+    notch: Biquad,
     eq: [Biquad; EQ_BANDS],
     lpf1: Biquad,
     lpf2: Biquad,
@@ -563,6 +746,7 @@ impl StereoChain {
             last: None,
             hpf1: Biquad::new(CoeffsF64::IDENTITY),
             hpf2: Biquad::new(CoeffsF64::IDENTITY),
+            notch: Biquad::new(CoeffsF64::IDENTITY),
             eq: [Biquad::new(CoeffsF64::IDENTITY); EQ_BANDS],
             lpf1: Biquad::new(CoeffsF64::IDENTITY),
             lpf2: Biquad::new(CoeffsF64::IDENTITY),
@@ -583,9 +767,27 @@ impl StereoChain {
         for b in &mut bands {
             *b = b.clamp();
         }
+        let notch_hz = if p.notch_hz.is_finite() {
+            p.notch_hz.clamp(NOTCH_MIN_HZ, NOTCH_MAX_HZ)
+        } else {
+            DEFAULT_NOTCH_HZ
+        };
+        let notch_gain_db = if p.notch_gain_db.is_finite() {
+            p.notch_gain_db.clamp(NOTCH_MIN_DB, NOTCH_MAX_DB)
+        } else {
+            DEFAULT_NOTCH_DB
+        };
+        let notch_q = if p.notch_q.is_finite() {
+            p.notch_q.clamp(NOTCH_MIN_Q, NOTCH_MAX_Q)
+        } else {
+            DEFAULT_NOTCH_Q
+        };
         let p = ChainParams {
             hpf_hz: p.hpf_hz.clamp(HPF_MIN_HZ, HPF_MAX_HZ),
             lpf_hz: p.lpf_hz.clamp(LPF_MIN_HZ, LPF_MAX_HZ),
+            notch_hz,
+            notch_gain_db,
+            notch_q,
             bands,
             ..*p
         };
@@ -605,6 +807,16 @@ impl StereoChain {
         } else {
             self.hpf1.set(CoeffsF64::IDENTITY);
             self.hpf2.set(CoeffsF64::IDENTITY);
+        }
+        if p.notch_on && p.notch_gain_db < -0.01 {
+            self.notch.set(peaking_f64(
+                p.notch_hz as f64,
+                p.notch_gain_db as f64,
+                p.notch_q as f64,
+                sr,
+            ));
+        } else {
+            self.notch.set(CoeffsF64::IDENTITY);
         }
         if p.eq_on {
             for i in 0..EQ_BANDS {
@@ -635,6 +847,7 @@ impl StereoChain {
     pub fn process(&mut self, x: [f32; 2]) -> [f32; 2] {
         let mut y = self.hpf1.process(x);
         y = self.hpf2.process(y);
+        y = self.notch.process(y);
         for bq in &mut self.eq {
             y = bq.process(y);
         }
@@ -726,6 +939,41 @@ mod tests {
     #[test]
     fn lpf_min_hz_is_20() {
         assert_eq!(LPF_MIN_HZ, 20.0);
+    }
+
+    #[test]
+    fn anti_resonance_notch_is_narrow_and_accurate() {
+        let p = ChainParams {
+            eq_on: false,
+            notch_on: true,
+            notch_hz: 160.0,
+            notch_gain_db: -15.0,
+            notch_q: 10.0,
+            ..Default::default()
+        };
+        let coeffs = chain_coeffs(&p, 48_000.0);
+        let at_target: f32 = coeffs.iter().map(|c| c.magnitude_db(160.0, 48_000.0)).sum();
+        let low_side: f32 = coeffs.iter().map(|c| c.magnitude_db(80.0, 48_000.0)).sum();
+        let high_side: f32 = coeffs.iter().map(|c| c.magnitude_db(400.0, 48_000.0)).sum();
+        assert!((at_target + 15.0).abs() < 0.2, "at_target={at_target}");
+        assert!(low_side.abs() < 0.5, "low_side={low_side}");
+        assert!(high_side.abs() < 0.5, "high_side={high_side}");
+    }
+
+    #[test]
+    fn all_eq_presets_are_valid_and_in_bounds() {
+        assert_eq!(EqPreset::ALL.len(), 15);
+        for preset in EqPreset::ALL {
+            let bands = preset.bands();
+            for b in bands {
+                assert!(b.freq_hz.is_finite() && (EQ_MIN_HZ..=EQ_MAX_HZ).contains(&b.freq_hz));
+                assert!(b.gain_db.is_finite() && (EQ_MIN_DB..=EQ_MAX_DB).contains(&b.gain_db));
+                assert!(b.q.is_finite() && (EQ_MIN_Q..=EQ_MAX_Q).contains(&b.q));
+            }
+            if let Some((_, hz, _)) = preset.hpf_override() {
+                assert!((HPF_MIN_HZ..=HPF_MAX_HZ).contains(&hz));
+            }
+        }
     }
 
     #[test]

@@ -11,8 +11,9 @@ use super::volume::output_slider_to_gain;
 use super::ComGuard;
 use crate::engine::EngineEvent;
 use crate::filter::{
-    default_eq_bands, ChainParams, EqBand, FilterSlope, StereoChain, EQ_BANDS, HPF_MAX_HZ,
-    HPF_MIN_HZ, LPF_MAX_HZ, LPF_MIN_HZ,
+    default_eq_bands, ChainParams, EqBand, FilterSlope, StereoChain, DEFAULT_NOTCH_DB,
+    DEFAULT_NOTCH_HZ, DEFAULT_NOTCH_Q, EQ_BANDS, HPF_MAX_HZ, HPF_MIN_HZ, LPF_MAX_HZ, LPF_MIN_HZ,
+    NOTCH_MAX_DB, NOTCH_MAX_HZ, NOTCH_MAX_Q, NOTCH_MIN_DB, NOTCH_MIN_HZ, NOTCH_MIN_Q,
 };
 use crate::hub::{Hub, ReadState, SAMPLE_RATE};
 use parking_lot::{Mutex, RwLock};
@@ -36,7 +37,7 @@ use windows::Win32::System::Threading::{
 };
 
 pub const MAX_DELAY_MS: f32 = 200.0;
-pub const MAX_GAIN: f32 = 1.5;
+pub const MAX_GAIN: f32 = super::volume::MAX_OUTPUT_SLIDER;
 const MAX_CALLBACK_FRAMES: usize = 4096;
 
 /// Une source audio live raccordée à une sortie (chaque route active produit 1..N taps).
@@ -62,10 +63,11 @@ pub enum TestSignal {
     Sine1k = 4,
     LeftTest = 5,
     RightTest = 6,
+    ResonanceSweep = 7,
 }
 
 impl TestSignal {
-    pub const ALL: [TestSignal; 7] = [
+    pub const ALL: [TestSignal; 8] = [
         TestSignal::Off,
         TestSignal::PinkNoise,
         TestSignal::Sine100,
@@ -73,6 +75,7 @@ impl TestSignal {
         TestSignal::Sine1k,
         TestSignal::LeftTest,
         TestSignal::RightTest,
+        TestSignal::ResonanceSweep,
     ];
 
     pub fn from_u8(v: u8) -> Self {
@@ -83,6 +86,7 @@ impl TestSignal {
             4 => TestSignal::Sine1k,
             5 => TestSignal::LeftTest,
             6 => TestSignal::RightTest,
+            7 => TestSignal::ResonanceSweep,
             _ => TestSignal::Off,
         }
     }
@@ -96,6 +100,7 @@ impl TestSignal {
             TestSignal::Sine1k => "1 kHz",
             TestSignal::LeftTest => "Gauche",
             TestSignal::RightTest => "Droite",
+            TestSignal::ResonanceSweep => "Résonance",
         }
     }
 }
@@ -238,7 +243,7 @@ impl BandAtomics {
 
 /// Réglages modifiables en direct par l'interface, lus sans verrou par le thread audio.
 pub struct OutputControl {
-    /// Position du curseur de volume (0..=1.5), passée par courbe perceptive.
+    /// Position du curseur de volume (0..=1.75), passée par courbe perceptive puis boost dB.
     gain: AtomicU32,
     balance: AtomicU32,
     mono: AtomicBool,
@@ -252,6 +257,10 @@ pub struct OutputControl {
     lpf_enabled: AtomicBool,
     lpf_hz: AtomicU32,
     lpf_slope: AtomicU8,
+    notch_enabled: AtomicBool,
+    notch_hz: AtomicU32,
+    notch_gain_db: AtomicU32,
+    notch_q: AtomicU32,
     invert: AtomicBool,
     delay_ms: AtomicU32,
     test_signal: AtomicU8,
@@ -289,6 +298,10 @@ impl OutputControl {
             lpf_enabled: AtomicBool::new(false),
             lpf_hz: AtomicU32::new(16_000.0f32.to_bits()),
             lpf_slope: AtomicU8::new(FilterSlope::Db12.to_u8()),
+            notch_enabled: AtomicBool::new(false),
+            notch_hz: AtomicU32::new(DEFAULT_NOTCH_HZ.to_bits()),
+            notch_gain_db: AtomicU32::new(DEFAULT_NOTCH_DB.to_bits()),
+            notch_q: AtomicU32::new(DEFAULT_NOTCH_Q.to_bits()),
             invert: AtomicBool::new(false),
             delay_ms: AtomicU32::new(0.0f32.to_bits()),
             test_signal: AtomicU8::new(TestSignal::Off as u8),
@@ -420,6 +433,34 @@ impl OutputControl {
         self.lpf_slope.store(s.to_u8(), Ordering::Relaxed);
     }
 
+    pub fn notch_enabled(&self) -> bool {
+        self.notch_enabled.load(Ordering::Relaxed)
+    }
+    pub fn set_notch_enabled(&self, v: bool) {
+        self.notch_enabled.store(v, Ordering::Relaxed);
+    }
+    pub fn notch_hz(&self) -> f32 {
+        load_f32(&self.notch_hz)
+    }
+    pub fn set_notch_hz(&self, v: f32) {
+        let v = if v.is_finite() { v } else { DEFAULT_NOTCH_HZ };
+        store_f32(&self.notch_hz, v.clamp(NOTCH_MIN_HZ, NOTCH_MAX_HZ));
+    }
+    pub fn notch_gain_db(&self) -> f32 {
+        load_f32(&self.notch_gain_db)
+    }
+    pub fn set_notch_gain_db(&self, v: f32) {
+        let v = if v.is_finite() { v } else { DEFAULT_NOTCH_DB };
+        store_f32(&self.notch_gain_db, v.clamp(NOTCH_MIN_DB, NOTCH_MAX_DB));
+    }
+    pub fn notch_q(&self) -> f32 {
+        load_f32(&self.notch_q)
+    }
+    pub fn set_notch_q(&self, v: f32) {
+        let v = if v.is_finite() { v } else { DEFAULT_NOTCH_Q };
+        store_f32(&self.notch_q, v.clamp(NOTCH_MIN_Q, NOTCH_MAX_Q));
+    }
+
     pub fn invert(&self) -> bool {
         self.invert.load(Ordering::Relaxed)
     }
@@ -465,12 +506,17 @@ impl OutputControl {
             lpf_on: self.lpf_enabled(),
             lpf_hz: self.lpf_hz(),
             lpf_slope: self.lpf_slope(),
+            notch_on: self.notch_enabled(),
+            notch_hz: self.notch_hz(),
+            notch_gain_db: self.notch_gain_db(),
+            notch_q: self.notch_q(),
             eq_on: self.eq_enabled(),
             bands: self.bands(),
         }
     }
 
-    /// Remet EQ, filtres, délai, balance, mono et polarité à plat (volume, mute, limiteur conservés).
+    /// Remet EQ, filtres, anti-résonance, délai, balance, mono et polarité à plat
+    /// (volume, mute et limiteur conservés).
     pub fn reset_processing(&self) {
         self.set_eq_enabled(true);
         self.set_bands(default_eq_bands());
@@ -480,6 +526,10 @@ impl OutputControl {
         self.set_lpf_enabled(false);
         self.set_lpf_hz(16_000.0);
         self.set_lpf_slope(FilterSlope::Db12);
+        self.set_notch_enabled(false);
+        self.set_notch_hz(DEFAULT_NOTCH_HZ);
+        self.set_notch_gain_db(DEFAULT_NOTCH_DB);
+        self.set_notch_q(DEFAULT_NOTCH_Q);
         self.set_invert(false);
         self.set_mono(false);
         self.set_balance(0.0);
@@ -552,7 +602,7 @@ impl TestGen {
         v
     }
 
-    fn fill(&mut self, signal: TestSignal, out: &mut [[f32; 2]]) {
+    fn fill(&mut self, signal: TestSignal, resonance_hz: f32, out: &mut [[f32; 2]]) {
         match signal {
             TestSignal::Off => {}
             TestSignal::PinkNoise => {
@@ -589,6 +639,14 @@ impl TestGen {
                 for dst in out.iter_mut() {
                     let v = self.next_sine(440.0);
                     *dst = [0.0, v];
+                }
+            }
+            TestSignal::ResonanceSweep => {
+                let f = resonance_hz.clamp(NOTCH_MIN_HZ, NOTCH_MAX_HZ);
+                for dst in out.iter_mut() {
+                    // Sinus doux (amplitude 0,14) pour repérer une résonance sans brutaliser l'enceinte.
+                    let v = self.next_sine(f) * (0.14 / 0.18);
+                    *dst = [v, v];
                 }
             }
         }
@@ -654,7 +712,7 @@ impl OutputProcessor {
     ) -> f32 {
         let test = ctl.test_signal();
         if test != TestSignal::Off {
-            self.test_gen.fill(test, input);
+            self.test_gen.fill(test, ctl.notch_hz(), input);
         }
 
         self.chain.update(&ctl.chain_params());

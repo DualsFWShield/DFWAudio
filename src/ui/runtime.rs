@@ -22,7 +22,7 @@ use crate::autostart;
 use crate::engine::{Engine, EngineEvent, RouteSpec};
 use crate::logger;
 use crate::settings::{
-    pick_startup_profile, OutputEntry, OutputSettings, Profile, RouteSettings, Settings,
+    pick_startup_profile, OutputEntry, OutputSettings, Profile, RouteSettings, Settings, SwitchRule,
 };
 use crate::tray::{Tray, TrayAction, TrayState};
 use crossbeam_channel::{bounded, unbounded, Receiver, RecvTimeoutError, Sender};
@@ -112,6 +112,98 @@ pub(super) enum ActiveView {
     Failed(String),
 }
 
+#[derive(Clone)]
+pub(super) struct SwitchSnapshot {
+    pub(super) outputs: Vec<OutputEntry>,
+    pub(super) routes: Vec<RouteSettings>,
+    pub(super) active_profile: Option<String>,
+    pub(super) view: ActiveView,
+}
+
+#[derive(Clone)]
+pub(super) struct ActiveSwitch {
+    pub(super) rule_id: String,
+    pub(super) device_id: String,
+    pub(super) device_name: String,
+    pub(super) snapshot: SwitchSnapshot,
+}
+
+/// Détecte les profils Bluetooth téléphonie mono (Hands-Free AG / HFP) pour
+/// privilégier systématiquement le endpoint Stéréo (A2DP) des casques sans fil.
+pub(super) fn is_hands_free_bluetooth(dev: &DeviceInfo) -> bool {
+    let n = format!(
+        "{} {}",
+        dev.name.to_lowercase(),
+        dev.role_name.as_deref().unwrap_or("").to_lowercase()
+    );
+    [
+        "hands-free",
+        "ag audio",
+        "casque pour téléphone",
+        "headset earphone",
+        "hfp",
+    ]
+    .iter()
+    .any(|k| n.contains(k))
+}
+
+/// Trouve le meilleur endpoint de sortie correspondant à une règle du Device Switcher.
+pub(super) fn match_device_for_rule<'a>(
+    rule: &SwitchRule,
+    render: &'a [DeviceInfo],
+) -> Option<&'a DeviceInfo> {
+    if !rule.enabled {
+        return None;
+    }
+    if let Some(id) = &rule.device_id {
+        if let Some(dev) = render.iter().find(|d| &d.id == id) {
+            return Some(dev);
+        }
+    }
+    let needle = rule.match_text.trim().to_lowercase();
+    if needle.is_empty() {
+        return None;
+    }
+    let explicit_virtual = is_virtual_keyword(&needle);
+    let matches: Vec<&DeviceInfo> = render
+        .iter()
+        .filter(|d| {
+            if d.is_virtual && !explicit_virtual {
+                return false;
+            }
+            let adapter_hit = d
+                .adapter_name
+                .as_deref()
+                .is_some_and(|a| a.to_lowercase().contains(&needle));
+            adapter_hit
+                || d.display_name.to_lowercase().contains(&needle)
+                || d.name.to_lowercase().contains(&needle)
+        })
+        .collect();
+    if matches.is_empty() {
+        return None;
+    }
+    if let Some(stereo) = matches.iter().copied().find(|d| !is_hands_free_bluetooth(d)) {
+        return Some(stereo);
+    }
+    Some(matches[0])
+}
+
+fn is_virtual_keyword(needle: &str) -> bool {
+    ["virtual", "cable", "dfw", "vb-audio", "voicemeeter", "sonar"]
+        .iter()
+        .any(|k| needle.contains(k))
+}
+
+/// Demande à Windows de libérer les pages mémoire inutilisées du working set.
+pub(super) fn trim_process_working_set() {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
 pub(super) struct AppCore {
     pub(super) wake: WakeSignal,
     pub(super) engine: Engine,
@@ -154,6 +246,10 @@ pub(super) struct AppCore {
     pub(super) start_minimized: bool,
     pub(super) auto_isolate: bool,
     pub(super) global_hotkeys: bool,
+    pub(super) device_switcher_enabled: bool,
+    pub(super) switch_rules: Vec<SwitchRule>,
+    pub(super) active_switch: Option<ActiveSwitch>,
+    suppressed_switch_rules: HashSet<String>,
     pub(super) window_size: Option<[f32; 2]>,
     pub(super) window_pos: Option<[f32; 2]>,
 
@@ -186,6 +282,8 @@ impl AppCore {
         let mut cfg_start_min = true;
         let mut auto_isolate = false;
         let mut global_hotkeys = true;
+        let mut device_switcher_enabled = true;
+        let mut switch_rules = Vec::new();
         let mut window_size = None;
         let mut window_pos = None;
         let mut iso_previous_default = None;
@@ -199,6 +297,8 @@ impl AppCore {
             cfg_start_min = s.start_minimized;
             auto_isolate = s.auto_isolate;
             global_hotkeys = s.global_hotkeys;
+            device_switcher_enabled = s.device_switcher_enabled;
+            switch_rules = s.switch_rules.clone();
             window_size = s.window_size;
             window_pos = s.window_pos;
             iso_previous_default = s.isolation_previous_default.clone();
@@ -263,6 +363,10 @@ impl AppCore {
             start_minimized: cfg_start_min,
             auto_isolate,
             global_hotkeys,
+            device_switcher_enabled,
+            switch_rules,
+            active_switch: None,
+            suppressed_switch_rules: HashSet::new(),
             window_size,
             window_pos,
             pending_restore,
@@ -485,6 +589,10 @@ impl AppCore {
             isolated,
             profiles: self.profiles.iter().map(|p| p.name.clone()).collect(),
             active_profile: self.active_profile.clone(),
+            active_switch_label: self
+                .active_switch
+                .as_ref()
+                .map(|s| s.device_name.clone()),
         };
         if next != self.last_tray_state {
             self.last_tray_state = next.clone();
@@ -916,6 +1024,9 @@ impl AppCore {
                 self.restore_settings(headless);
             }
             self.check_virtual_cable_isolation(headless);
+            if self.pending_restore.is_none() {
+                self.evaluate_device_switcher(headless);
+            }
             let now = Instant::now();
             for f in &mut self.failed {
                 if self.render.iter().any(|d| d.id == f.id)
@@ -1090,6 +1201,7 @@ impl AppCore {
         }
 
         self.maybe_auto_isolate(headless);
+        self.evaluate_device_switcher(headless);
         self.last_saved = Some(self.current_settings());
         if saved.isolation_previous_default != self.iso_previous_default {
             let snap = self.current_settings();
@@ -1098,6 +1210,80 @@ impl AppCore {
     }
 
     pub(super) fn current_settings(&self) -> Settings {
+        let mut switch_rules = self.switch_rules.clone();
+        let (outputs, routes, active_profile, selected) = if let Some(sw) = &self.active_switch {
+            // Mémorise les réglages live de la sortie basculée dans sa règle,
+            // sans écraser les sorties habituelles du PC dans settings.json.
+            if let Some(ctl) = self.engine.output_control(&sw.device_id) {
+                if let Some(rule) = switch_rules.iter_mut().find(|r| r.id == sw.rule_id) {
+                    rule.output_settings = Some(OutputSettings::from_control(&ctl));
+                }
+            }
+            let sel = match &sw.snapshot.view {
+                ActiveView::Output(id) | ActiveView::Failed(id) => Some(id.clone()),
+                ActiveView::Sources => None,
+            };
+            (
+                sw.snapshot.outputs.clone(),
+                sw.snapshot.routes.clone(),
+                sw.snapshot.active_profile.clone(),
+                sel,
+            )
+        } else {
+            let mut outputs = Vec::new();
+            for id in &self.order {
+                if let Some(ctl) = self.engine.output_control(id) {
+                    outputs.push(OutputEntry {
+                        device_id: id.clone(),
+                        settings: OutputSettings::from_control(&ctl),
+                    });
+                }
+            }
+            for f in &self.failed {
+                outputs.push(OutputEntry {
+                    device_id: f.id.clone(),
+                    settings: OutputSettings::from_control(&f.control),
+                });
+            }
+            let routes: Vec<RouteSettings> = self
+                .engine
+                .routes()
+                .iter()
+                .map(RouteSettings::from_spec)
+                .collect();
+            let selected = match &self.view {
+                ActiveView::Output(id) | ActiveView::Failed(id) => Some(id.clone()),
+                ActiveView::Sources => None,
+            };
+            (outputs, routes, self.active_profile.clone(), selected)
+        };
+        Settings {
+            latency: self.engine.latency,
+            stream_mode: self.engine.stream_mode,
+            outputs,
+            routes,
+            live_target: None,
+            live_gain_db: None,
+            capture_running: None,
+            profiles: self.profiles.clone(),
+            active_profile,
+            selected,
+            master_volume: self.master.volume(),
+            master_mute: self.master.is_muted(),
+            start_minimized: self.start_minimized,
+            auto_isolate: self.auto_isolate,
+            global_hotkeys: self.global_hotkeys,
+            device_switcher_enabled: self.device_switcher_enabled,
+            switch_rules,
+            window_size: self.window_size,
+            window_pos: self.window_pos,
+            isolation_previous_default: self.iso_previous_default.clone(),
+        }
+    }
+
+    // ------------------------------------------------------------ Device Switcher
+
+    fn capture_switch_snapshot(&self) -> SwitchSnapshot {
         let mut outputs = Vec::new();
         for id in &self.order {
             if let Some(ctl) = self.engine.output_control(id) {
@@ -1113,36 +1299,331 @@ impl AppCore {
                 settings: OutputSettings::from_control(&f.control),
             });
         }
-        let routes: Vec<RouteSettings> = self
+        let routes = self
             .engine
             .routes()
             .iter()
             .map(RouteSettings::from_spec)
             .collect();
-        let selected = match &self.view {
-            ActiveView::Output(id) | ActiveView::Failed(id) => Some(id.clone()),
-            ActiveView::Sources => None,
-        };
-        Settings {
-            latency: self.engine.latency,
-            stream_mode: self.engine.stream_mode,
+        SwitchSnapshot {
             outputs,
             routes,
-            live_target: None,
-            live_gain_db: None,
-            capture_running: None,
-            profiles: self.profiles.clone(),
             active_profile: self.active_profile.clone(),
-            selected,
-            master_volume: self.master.volume(),
-            master_mute: self.master.is_muted(),
-            start_minimized: self.start_minimized,
-            auto_isolate: self.auto_isolate,
-            global_hotkeys: self.global_hotkeys,
-            window_size: self.window_size,
-            window_pos: self.window_pos,
-            isolation_previous_default: self.iso_previous_default.clone(),
+            view: self.view.clone(),
         }
+    }
+
+    fn persist_active_switch_settings(&mut self) {
+        if let Some(sw) = &self.active_switch {
+            if let Some(ctl) = self.engine.output_control(&sw.device_id) {
+                if let Some(rule) = self.switch_rules.iter_mut().find(|r| r.id == sw.rule_id) {
+                    rule.output_settings = Some(OutputSettings::from_control(&ctl));
+                }
+            }
+        }
+    }
+
+    fn restore_from_snapshot(&mut self, snap: SwitchSnapshot, headless: bool) {
+        let old_ids = self.order.clone();
+        for id in old_ids {
+            self.engine.stop_output(&id);
+        }
+        self.order.clear();
+        self.failed.clear();
+        self.auto_retrying.clear();
+        self.retry_attempts.clear();
+
+        for entry in &snap.outputs {
+            let ctl = Arc::new(OutputControl::new());
+            entry.settings.apply(&ctl);
+            match self.engine.start_output_with(entry.device_id.clone(), ctl) {
+                Ok(()) => self.order.push(entry.device_id.clone()),
+                Err(e) => {
+                    if let Some(c) = self.engine.take_stopped_output(&entry.device_id) {
+                        self.push_failed(
+                            entry.device_id.clone(),
+                            c,
+                            e,
+                            Instant::now() + failed_retry_delay(0),
+                        );
+                    }
+                }
+            }
+        }
+        let specs: Vec<RouteSpec> = snap.routes.iter().map(RouteSettings::to_spec).collect();
+        self.engine.set_routes(specs);
+        self.active_profile = snap.active_profile;
+        self.view = match snap.view {
+            ActiveView::Output(id) if self.order.contains(&id) => ActiveView::Output(id),
+            ActiveView::Failed(id) if self.failed.iter().any(|f| f.id == id) => {
+                ActiveView::Failed(id)
+            }
+            _ => self
+                .order
+                .first()
+                .cloned()
+                .map(ActiveView::Output)
+                .unwrap_or(ActiveView::Sources),
+        };
+        self.maybe_auto_isolate(headless);
+    }
+
+    pub(super) fn evaluate_device_switcher(&mut self, headless: bool) {
+        // Retire la suspension dès que le périphérique est réellement déconnecté.
+        let rules_ref = &self.switch_rules;
+        let render_ref = &self.render;
+        self.suppressed_switch_rules.retain(|rid| {
+            rules_ref
+                .iter()
+                .find(|r| &r.id == rid)
+                .is_some_and(|r| match_device_for_rule(r, render_ref).is_some())
+        });
+
+        let winner = if self.device_switcher_enabled {
+            self.switch_rules
+                .iter()
+                .filter(|r| !self.suppressed_switch_rules.contains(&r.id))
+                .find_map(|r| {
+                    match_device_for_rule(r, &self.render).map(|d| (r.clone(), d.id.clone(), d.short_name()))
+                })
+        } else {
+            None
+        };
+
+        match (self.active_switch.clone(), winner) {
+            (Some(cur), Some((rule, dev_id, _)))
+                if cur.rule_id == rule.id && cur.device_id == dev_id =>
+            {
+                // Toujours actif sur la même règle/sortie.
+            }
+            (Some(cur), None) => {
+                self.persist_active_switch_settings();
+                self.active_switch = None;
+                let dev_name = cur.device_name.clone();
+                self.restore_from_snapshot(cur.snapshot, headless);
+                self.save_if_dirty();
+                let msg = format!("« {dev_name} » déconnecté : sorties précédentes restaurées.");
+                self.set_info(msg.clone());
+                if headless {
+                    if let Some(tray) = &self.tray {
+                        tray.notify("DFW Audio Router", &msg, false);
+                    }
+                }
+            }
+            (cur_opt, Some((rule, dev_id, dev_name))) => {
+                let snapshot = if let Some(cur) = cur_opt {
+                    self.persist_active_switch_settings();
+                    cur.snapshot
+                } else {
+                    self.capture_switch_snapshot()
+                };
+
+                if let Some(profile_name) = rule.profile.clone() {
+                    if self.profiles.iter().any(|p| p.name == profile_name) {
+                        self.apply_profile_by_name(&profile_name, headless);
+                        self.active_switch = Some(ActiveSwitch {
+                            rule_id: rule.id.clone(),
+                            device_id: dev_id,
+                            device_name: dev_name.clone(),
+                            snapshot,
+                        });
+                        let msg = format!("Bascule auto : profil « {profile_name} » ({dev_name}).");
+                        self.set_info(msg.clone());
+                        if headless {
+                            if let Some(tray) = &self.tray {
+                                tray.notify("DFW Audio Router", &msg, false);
+                            }
+                        }
+                        return;
+                    }
+                }
+
+                // Mode exclusif : uniquement le périphérique détecté.
+                if rule.exclusive_only {
+                    let existing_ctl = self.engine.output_control(&dev_id);
+                    let old_ids = self.order.clone();
+                    for id in old_ids {
+                        if id != dev_id {
+                            self.engine.stop_output(&id);
+                        }
+                    }
+                    self.order.retain(|x| x == &dev_id);
+                    self.failed.clear();
+                    self.auto_retrying.clear();
+                    self.retry_attempts.clear();
+
+                    if let Some(ctl) = existing_ctl {
+                        if let Some(os) = &rule.output_settings {
+                            os.apply(&ctl);
+                        }
+                        if !self.order.contains(&dev_id) {
+                            self.order.push(dev_id.clone());
+                        }
+                    } else {
+                        let ctl = Arc::new(OutputControl::new());
+                        if let Some(os) = &rule.output_settings {
+                            os.apply(&ctl);
+                        }
+                        match self.engine.start_output_with(dev_id.clone(), ctl) {
+                            Ok(()) => self.order.push(dev_id.clone()),
+                            Err(e) => {
+                                if let Some(c) = self.engine.take_stopped_output(&dev_id) {
+                                    self.push_failed(
+                                        dev_id.clone(),
+                                        c,
+                                        e.clone(),
+                                        Instant::now() + failed_retry_delay(0),
+                                    );
+                                }
+                                self.set_error(format!("Bascule auto ({dev_name}) : {e}"));
+                            }
+                        }
+                    }
+
+                    // Toutes les routes actives suivent ce périphérique.
+                    let mut routes = self.engine.routes();
+                    for r in &mut routes {
+                        r.route_to_all = true;
+                        r.outputs.clear();
+                    }
+                    self.engine.set_routes(routes);
+                    if self.order.contains(&dev_id) {
+                        self.view = ActiveView::Output(dev_id.clone());
+                    }
+                } else if !self.order.contains(&dev_id) {
+                    let ctl = Arc::new(OutputControl::new());
+                    if let Some(os) = &rule.output_settings {
+                        os.apply(&ctl);
+                    }
+                    if self.engine.start_output_with(dev_id.clone(), ctl).is_ok() {
+                        self.order.push(dev_id.clone());
+                    }
+                }
+
+                if rule.auto_isolate {
+                    let prev_auto = self.auto_isolate;
+                    self.auto_isolate = true;
+                    self.maybe_auto_isolate(headless);
+                    self.auto_isolate = prev_auto;
+                } else {
+                    self.maybe_auto_isolate(headless);
+                }
+
+                self.active_switch = Some(ActiveSwitch {
+                    rule_id: rule.id.clone(),
+                    device_id: dev_id,
+                    device_name: dev_name.clone(),
+                    snapshot,
+                });
+                let msg = format!("Bascule auto : son uniquement sur « {dev_name} ».");
+                self.set_info(msg.clone());
+                if headless {
+                    if let Some(tray) = &self.tray {
+                        tray.notify("DFW Audio Router", &msg, false);
+                    }
+                }
+            }
+            (None, None) => {}
+        }
+    }
+
+    pub(super) fn suspend_active_switch(&mut self, headless: bool) {
+        let Some(sw) = self.active_switch.take() else {
+            return;
+        };
+        if let Some(ctl) = self.engine.output_control(&sw.device_id) {
+            if let Some(rule) = self.switch_rules.iter_mut().find(|r| r.id == sw.rule_id) {
+                rule.output_settings = Some(OutputSettings::from_control(&ctl));
+            }
+        }
+        self.suppressed_switch_rules.insert(sw.rule_id);
+        self.restore_from_snapshot(sw.snapshot, headless);
+        self.save_if_dirty();
+        self.set_info(format!(
+            "Bascule « {} » suspendue jusqu'à la prochaine reconnexion.",
+            sw.device_name
+        ));
+    }
+
+    pub(super) fn is_rule_suppressed(&self, rule_id: &str) -> bool {
+        self.suppressed_switch_rules.contains(rule_id)
+    }
+
+    pub(super) fn add_switch_rule(&mut self, match_text: String, device_id: Option<String>, name: Option<String>) {
+        let needle = match_text.trim().to_string();
+        if needle.is_empty() && device_id.is_none() {
+            return;
+        }
+        let disp = name
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| needle.clone());
+        let id = if let Some(ref did) = device_id {
+            format!("sw:id:{did}")
+        } else {
+            format!("sw:{}", needle.to_lowercase())
+        };
+        if self.switch_rules.iter().any(|r| r.id == id) {
+            self.set_info("Cette règle de bascule existe déjà.");
+            return;
+        }
+        let mut rule = SwitchRule {
+            id,
+            name: disp,
+            match_text: needle,
+            device_id,
+            enabled: true,
+            exclusive_only: true,
+            profile: None,
+            auto_isolate: false,
+            output_settings: None,
+        };
+        rule.sanitize();
+        self.switch_rules.push(rule);
+        self.evaluate_device_switcher(false);
+        self.save_if_dirty();
+    }
+
+    pub(super) fn remove_switch_rule(&mut self, rule_id: &str) {
+        self.switch_rules.retain(|r| r.id != rule_id);
+        self.suppressed_switch_rules.remove(rule_id);
+        self.evaluate_device_switcher(false);
+        self.save_if_dirty();
+    }
+
+    pub(super) fn toggle_switch_rule(&mut self, rule_id: &str) {
+        if let Some(r) = self.switch_rules.iter_mut().find(|r| r.id == rule_id) {
+            r.enabled = !r.enabled;
+        }
+        self.suppressed_switch_rules.remove(rule_id);
+        self.evaluate_device_switcher(false);
+        self.save_if_dirty();
+    }
+
+    pub(super) fn move_switch_rule(&mut self, rule_id: &str, delta: isize) {
+        let Some(idx) = self.switch_rules.iter().position(|r| r.id == rule_id) else {
+            return;
+        };
+        let next = (idx as isize + delta).clamp(0, (self.switch_rules.len() - 1) as isize) as usize;
+        if next != idx {
+            self.switch_rules.swap(idx, next);
+            self.evaluate_device_switcher(false);
+            self.save_if_dirty();
+        }
+    }
+
+    pub(super) fn cycle_switch_rule_profile(&mut self, rule_id: &str) {
+        let names: Vec<String> = self.profiles.iter().map(|p| p.name.clone()).collect();
+        if let Some(r) = self.switch_rules.iter_mut().find(|r| r.id == rule_id) {
+            r.profile = match &r.profile {
+                None => names.first().cloned(),
+                Some(cur) => {
+                    let pos = names.iter().position(|n| n == cur);
+                    pos.and_then(|i| names.get(i + 1).cloned())
+                }
+            };
+        }
+        self.evaluate_device_switcher(false);
+        self.save_if_dirty();
     }
 
     pub(super) fn save_if_dirty(&mut self) {
@@ -1442,19 +1923,20 @@ impl AppCore {
 
 pub(super) enum HeadlessExit {
     Quit,
-    OpenUi(Box<AppCore>),
+    OpenUi,
 }
 
-/// Boucle principale purement Win32 (zéro fenêtre, zéro OpenGL) tant que
-/// l'application reste en arrière-plan après un lancement `--minimized`.
-pub(super) fn run_headless(saved: Option<Settings>) -> HeadlessExit {
+/// Boucle principale purement Win32 (zéro fenêtre, zéro UI, zéro canvas) tant que
+/// l'application reste en arrière-plan dans la zone de notification.
+pub(super) fn run_headless_loop(core: &mut AppCore) -> HeadlessExit {
     let (wake_tx, wake_rx) = bounded::<()>(1);
-    let wake = WakeSignal::new();
-    wake.set(Arc::new(move || {
+    core.wake.set(Arc::new(move || {
         let _ = wake_tx.try_send(());
     }));
-
-    let mut core = AppCore::new(saved, wake, 0, true);
+    // Libère la liste des entrées tant qu'aucune fenêtre n'est affichée.
+    core.capture.clear();
+    core.capture.shrink_to_fit();
+    trim_process_working_set();
 
     loop {
         let mut actions = Vec::new();
@@ -1466,13 +1948,16 @@ pub(super) fn run_headless(saved: Option<Settings>) -> HeadlessExit {
         for action in actions {
             match action {
                 TrayAction::Show => {
-                    return HeadlessExit::OpenUi(Box::new(core));
+                    return HeadlessExit::OpenUi;
                 }
                 TrayAction::ToggleMasterMute => {
                     core.master.toggle_mute();
                 }
                 TrayAction::ToggleIsolation => {
                     core.toggle_isolation(true);
+                }
+                TrayAction::SuspendSwitch => {
+                    core.suspend_active_switch(true);
                 }
                 TrayAction::SelectProfile(name) => {
                     core.apply_profile_by_name(&name, true);
@@ -1570,5 +2055,61 @@ mod tests {
         assert!(d0 <= d1 && d1 <= d2 && d2 <= d3 && d3 <= d8 && d8 == d99);
         assert_eq!(d0, Duration::from_secs(1));
         assert_eq!(d99, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn device_switcher_prefers_bluetooth_stereo_over_hands_free() {
+        let mk = |id: &str, name: &str, role: Option<&str>, adapter: Option<&str>, is_virtual: bool| {
+            DeviceInfo {
+                id: id.into(),
+                name: name.into(),
+                display_name: name.into(),
+                role_name: role.map(str::to_string),
+                adapter_name: adapter.map(str::to_string),
+                is_default: false,
+                is_virtual,
+                format: None,
+                max_format: None,
+                supported_rates: Vec::new(),
+                supported_bits: Vec::new(),
+            }
+        };
+        let render = vec![
+            mk(
+                "hfp",
+                "Casque pour téléphone (Nothing Ear Hands-Free AG Audio)",
+                Some("Casque pour téléphone"),
+                Some("Nothing Ear Hands-Free AG Audio"),
+                false,
+            ),
+            mk(
+                "a2dp",
+                "Casque (Nothing Ear Stereo)",
+                Some("Casque"),
+                Some("Nothing Ear Stereo"),
+                false,
+            ),
+            mk(
+                "virt",
+                "Nothing Virtual Cable",
+                None,
+                Some("Nothing Virtual Cable"),
+                true,
+            ),
+        ];
+        let rule = SwitchRule {
+            id: "sw:nothing".into(),
+            name: "Nothing".into(),
+            match_text: "Nothing".into(),
+            enabled: true,
+            ..SwitchRule::default()
+        };
+        assert_eq!(
+            match_device_for_rule(&rule, &render).map(|d| d.id.as_str()),
+            Some("a2dp")
+        );
+        let mut disabled = rule;
+        disabled.enabled = false;
+        assert!(match_device_for_rule(&disabled, &render).is_none());
     }
 }

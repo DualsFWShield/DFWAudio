@@ -228,24 +228,62 @@ pub fn compact_toggle(ui: &mut Ui, value: bool) -> Option<bool> {
 
 // ---------------------------------------------------------------- Logo
 
-/// Petite icône vectorielle : carré arrondi sombre, barres d'onde accent.
+/// Petite icône vectorielle assortie à la DA DFW (fond obsidian, bordure cyan-acier,
+/// cône bleu->cyan, onde interne blanche et double branche de routage cyan).
 pub fn logo(ui: &mut Ui, size: f32) {
     let rect = ui.allocate(vec2(size, size));
-    ui.fill(rect, 10.0, Color::hex(0x122A33));
-    ui.stroke(rect, 10.0, 1.0, alpha(ACCENT, 140));
-    let bars: [(f32, f32, Color); 4] = [
-        (0.24, 0.34, ACCENT),
-        (0.41, 0.62, ACCENT),
-        (0.58, 0.46, VIOLET),
-        (0.75, 0.28, VIOLET),
-    ];
-    for (fx, fh, color) in bars {
-        let cx = rect.x + rect.w * fx;
-        let h = rect.h * fh;
-        let w = rect.w * 0.085;
-        let bar = Rect::new(cx - w * 0.5, rect.center().y - h * 0.5, w, h);
-        ui.fill(bar, 2.0, color);
-    }
+    let r = size * 0.25;
+    ui.fill(rect, r, Color::hex(0x0E1523));
+    ui.stroke(rect, r, (size * 0.045).max(1.2), Color::hex(0x205372));
+
+    let p = |u: f32, v: f32| vec2(rect.x + rect.w * u, rect.y + rect.h * v);
+
+    // Bloc arrière moteur
+    ui.fill(
+        Rect::new(
+            rect.x + rect.w * 0.18,
+            rect.y + rect.h * 0.38,
+            rect.w * 0.115,
+            rect.h * 0.24,
+        ),
+        size * 0.03,
+        Color::hex(0x3B60E8),
+    );
+    // Pavillon acoustique bleu -> cyan
+    ui.push(Shape::Polygon {
+        points: vec![p(0.32, 0.38), p(0.49, 0.23), p(0.49, 0.77), p(0.32, 0.62)],
+        paint: Paint::diagonal(
+            Color::hex(0x1BC6EE),
+            Color::hex(0x1A84EA),
+            Color::hex(0x3B60E8),
+        ),
+    });
+
+    let arc_pts = |radius: f32, a0: f32, a1: f32| -> Vec<Vec2> {
+        let steps = 10;
+        (0..=steps)
+            .map(|i| {
+                let a = a0 + (a1 - a0) * (i as f32 / steps as f32);
+                p(0.45 + radius * a.cos(), 0.50 + radius * a.sin())
+            })
+            .collect()
+    };
+
+    // Onde interne blanche
+    ui.push(Shape::Path {
+        lines: vec![arc_pts(0.17, -0.68, 0.68)],
+        width: (size * 0.072).max(1.6),
+        color: Color::hex(0xF6F8FB),
+    });
+    // Onde externe scindée en deux branches (multi-sorties)
+    ui.push(Shape::Path {
+        lines: vec![
+            arc_pts(0.31, -0.83, -0.25),
+            arc_pts(0.31, 0.25, 0.83),
+        ],
+        width: (size * 0.072).max(1.6),
+        color: Color::hex(0x1FD0F2),
+    });
 }
 
 // ---------------------------------------------------------------- Mesures
@@ -472,9 +510,27 @@ pub fn eq_graph(ui: &mut Ui, params: &ChainParams, accent: Color, height: f32) -
             if align_left { Align::Left } else { Align::Right },
         );
     }
+    if params.notch_on {
+        let x = fx(params.notch_hz);
+        ui.fill(
+            Rect::new(x - 0.5, plot.y, 1.0, plot.h),
+            0.0,
+            alpha(DANGER, 190),
+        );
+        let align_left = x < plot.right() - 78.0;
+        let lx = if align_left { x + 5.0 } else { x - 75.0 };
+        ui.text_in(
+            Rect::new(lx, plot.y + 4.0, 72.0, 12.0),
+            &format!("Notch {}", fmt_hz_short(params.notch_hz)),
+            9.5,
+            Weight::Medium,
+            lighten(DANGER, 0.15),
+            if align_left { Align::Left } else { Align::Right },
+        );
+    }
 
-    // Courbe + aire entre la courbe et la ligne 0 dB.
-    let curve = response_curve(params, crate::hub::SAMPLE_RATE as f32, 200);
+    // Courbe + aire entre la courbe et la ligne 0 dB (résolution élevée pour les encoches fines).
+    let curve = response_curve(params, crate::hub::SAMPLE_RATE as f32, 320);
     let pts: Vec<Vec2> = curve.iter().map(|(f, db)| vec2(fx(*f), fy(*db))).collect();
     let y0 = fy(0.0);
     if pts.len() >= 2 {
