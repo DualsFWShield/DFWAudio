@@ -248,6 +248,23 @@ impl Engine {
         self.rebuild_tap_lists();
     }
 
+    /// Retire immédiatement la sortie et laisse un thread détaché joindre le
+    /// thread WASAPI afin de ne jamais figer le thread UI au clic sur `×`.
+    pub fn stop_output_detached(&mut self, device_id: &str) {
+        if let Some(mut handle) = self.outputs.remove(device_id) {
+            handle.stop.store(true, Ordering::Release);
+            handle.control.clear_info();
+            if let Some(join) = handle.join.take() {
+                let _ = thread::Builder::new()
+                    .name("dfw-out-join".into())
+                    .spawn(move || {
+                        let _ = join.join();
+                    });
+            }
+        }
+        self.rebuild_tap_lists();
+    }
+
     pub fn start_output_with(
         &mut self,
         device_id: String,
@@ -304,13 +321,20 @@ impl Engine {
     fn restart_outputs(&mut self) -> Result<(), String> {
         let ids: Vec<String> = self.outputs.keys().cloned().collect();
         let mut kept: Vec<(String, Arc<OutputControl>)> = Vec::with_capacity(ids.len());
+        let mut removed: Vec<OutputHandle> = Vec::with_capacity(ids.len());
+        // Signale d'abord l'arrêt à toutes les sorties pour qu'elles s'arrêtent en parallèle.
         for id in &ids {
-            if let Some(handle) = self.outputs.get(id) {
+            if let Some(handle) = self.outputs.remove(id) {
+                handle.stop.store(true, Ordering::Release);
                 kept.push((id.clone(), handle.control.clone()));
+                removed.push(handle);
             }
         }
-        for id in &ids {
-            self.stop_output(id);
+        for mut handle in removed {
+            if let Some(join) = handle.join.take() {
+                let _ = join.join();
+            }
+            handle.control.clear_info();
         }
         let mut first_err: Option<String> = None;
         for (id, control) in kept {

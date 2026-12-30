@@ -26,7 +26,7 @@ use crate::settings::{
 };
 use crate::tray::{Tray, TrayAction, TrayState};
 use crossbeam_channel::{bounded, unbounded, Receiver, RecvTimeoutError, Sender};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::thread;
@@ -34,9 +34,73 @@ use std::time::{Duration, Instant};
 use dfw_virtual_cables::embedded::EmbeddedController;
 
 pub(super) const AUTOSAVE_DELAY: Duration = Duration::from_millis(700);
+const AUTOSAVE_CHECK_INTERVAL: Duration = Duration::from_millis(400);
 pub(super) const APPS_POLL_INTERVAL: Duration = Duration::from_millis(1800);
 pub(super) const HEADLESS_APPS_POLL_INTERVAL: Duration = Duration::from_millis(2500);
 pub(super) const HEADLESS_BOOT_RETRY_INTERVAL: Duration = Duration::from_millis(1000);
+
+/// Écrivain disque asynchrone (dernier état gagnant) : empêche les écritures JSON
+/// ou les retries Windows Defender/OneDrive de bloquer le thread UI.
+struct SettingsWriter {
+    shared: Arc<(Mutex<SettingsWriterState>, Condvar)>,
+    join: Mutex<Option<thread::JoinHandle<()>>>,
+}
+
+#[derive(Default)]
+struct SettingsWriterState {
+    pending: Option<Settings>,
+    stop: bool,
+}
+
+impl SettingsWriter {
+    fn start() -> Self {
+        let shared = Arc::new((Mutex::new(SettingsWriterState::default()), Condvar::new()));
+        let s = shared.clone();
+        let join = thread::Builder::new()
+            .name("dfw-settings".into())
+            .spawn(move || loop {
+                let next = {
+                    let mut st = s.0.lock();
+                    loop {
+                        if let Some(snap) = st.pending.take() {
+                            break Some(snap);
+                        }
+                        if st.stop {
+                            return;
+                        }
+                        s.1.wait(&mut st);
+                    }
+                };
+                if let Some(snap) = next {
+                    if let Err(e) = snap.save() {
+                        logger::error(format!("Sauvegarde des réglages : {e}"));
+                    }
+                }
+            })
+            .ok();
+        Self {
+            shared,
+            join: Mutex::new(join),
+        }
+    }
+
+    fn enqueue(&self, snap: Settings) {
+        let mut st = self.shared.0.lock();
+        st.pending = Some(snap);
+        self.shared.1.notify_one();
+    }
+
+    fn flush_and_stop(&self) {
+        {
+            let mut st = self.shared.0.lock();
+            st.stop = true;
+            self.shared.1.notify_all();
+        }
+        if let Some(j) = self.join.lock().take() {
+            let _ = j.join();
+        }
+    }
+}
 
 /// Signal de réveil interchangeable entre la boucle headless et `egui::Context`.
 #[derive(Clone, Default)]
@@ -261,6 +325,8 @@ pub(super) struct AppCore {
     pub(super) iso_previous_default: Option<String>,
     last_saved: Option<Settings>,
     save_dirty_since: Option<Instant>,
+    last_autosave_check: Instant,
+    settings_writer: SettingsWriter,
     last_tray_state: TrayState,
     boot_retry_at: Instant,
     pub(super) shutdown_done: bool,
@@ -379,6 +445,8 @@ impl AppCore {
             iso_previous_default,
             last_saved: None,
             save_dirty_since: None,
+            last_autosave_check: Instant::now(),
+            settings_writer: SettingsWriter::start(),
             last_tray_state: TrayState::default(),
             boot_retry_at: Instant::now() + HEADLESS_BOOT_RETRY_INTERVAL,
             shutdown_done: false,
@@ -582,7 +650,7 @@ impl AppCore {
 
     pub(super) fn sync_tray_state(&mut self) {
         let isolated = matches!(
-            self.isolation.status(&self.render, &self.order),
+            self.isolation.status_fast(&self.render, &self.order),
             IsolationStatus::AlreadyIsolated { .. }
         );
         if self.pending_restore.is_none() {
@@ -1647,6 +1715,12 @@ impl AppCore {
         if self.pending_restore.is_some() {
             return;
         }
+        if self.save_dirty_since.is_none()
+            && self.last_autosave_check.elapsed() < AUTOSAVE_CHECK_INTERVAL
+        {
+            return;
+        }
+        self.last_autosave_check = Instant::now();
         let snap = self.current_settings();
         if self.last_saved.as_ref() == Some(&snap) {
             self.save_dirty_since = None;
@@ -1661,9 +1735,7 @@ impl AppCore {
     fn write_settings(&mut self, snap: &Settings) {
         self.save_dirty_since = None;
         self.last_saved = Some(snap.clone());
-        if let Err(e) = snap.save() {
-            self.set_error(format!("Sauvegarde des réglages : {e}"));
-        }
+        self.settings_writer.enqueue(snap.clone());
     }
 
     pub(super) fn snapshot_profile(&self, name: String) -> Profile {
@@ -1963,6 +2035,7 @@ impl AppCore {
         // Persiste immédiatement la sortie par défaut restaurée dans les
         // réglages, pour que l'état enregistré corresponde à Windows.
         self.save_if_dirty();
+        self.settings_writer.flush_and_stop();
         self.virtual_cables.shutdown();
         self.hotplug = None;
         self.engine.shutdown();

@@ -22,7 +22,7 @@ use crate::settings::{Profile, Settings};
 use crate::tray::TrayAction;
 use crate::updater::{self, DownloadEvent, ReleaseUpdate, UpdateStatus};
 use crossbeam_channel::{unbounded, Receiver};
-use dfw_virtual_cables::embedded::{CableRunMode, ServiceState, StatusTone};
+use dfw_virtual_cables::embedded::{CableRunMode, CableStatusSnapshot, ServiceState, StatusTone};
 use peak_rust::prelude::*;
 use peak_rust::render::{ellipsize, line_height, measure, wrap, Weight};
 use runtime::{
@@ -260,6 +260,13 @@ struct Host<'a> {
     error: Option<Box<dyn Error>>,
 
     smooth_peaks: HashMap<String, f32>,
+    frame_vc_snapshot: Option<CableStatusSnapshot>,
+    frame_isolation: IsolationStatus,
+    frame_interval: Duration,
+    pending_pointer: Option<Vec2>,
+    redraw_requested: bool,
+    scroll_pending: f32,
+    scroll_last_time: Instant,
     manual_exe_input: String,
     new_cable_name: String,
     new_switch_pattern: String,
@@ -316,6 +323,13 @@ impl<'a> Host<'a> {
             exposed: true,
             error: None,
             smooth_peaks: HashMap::new(),
+            frame_vc_snapshot: None,
+            frame_isolation: IsolationStatus::NoDefaultDevice,
+            frame_interval: FRAME,
+            pending_pointer: None,
+            redraw_requested: false,
+            scroll_pending: 0.0,
+            scroll_last_time: now,
             manual_exe_input: String::new(),
             new_cable_name: String::new(),
             new_switch_pattern: String::new(),
@@ -369,6 +383,11 @@ impl<'a> Host<'a> {
         self.alias_edits.shrink_to_fit();
         self.core.capture.clear();
         self.core.capture.shrink_to_fit();
+        self.frame_vc_snapshot = None;
+        self.pending_pointer = None;
+        self.redraw_requested = false;
+        self.scroll_pending = 0.0;
+        widgets::clear_ui_caches();
         self.main_hwnd = 0;
         crate::tray::set_main_window(0);
         self.core.virtual_cables.set_main_window(0);
@@ -432,6 +451,10 @@ impl<'a> Host<'a> {
             .with_visible(false)
             .with_window_icon(icon);
         if let Some(mon) = events.primary_monitor() {
+            if let Some(mhz) = mon.refresh_rate_millihertz() {
+                let hz = (mhz as f64 / 1000.0).clamp(60.0, 165.0);
+                self.frame_interval = Duration::from_secs_f64(1.0 / hz);
+            }
             let scale = mon.scale_factor() as f32;
             let mpos = mon.position();
             let msize = mon.size();
@@ -500,13 +523,38 @@ impl<'a> Host<'a> {
         };
         let scale = window.scale_factor() as f32;
         let now = Instant::now();
-        let dt = if self.animating {
-            (now - self.last_frame).as_secs_f32().min(0.1)
+        let dt = if self.animating || self.scroll_pending.abs() > 0.25 {
+            (now - self.last_frame).as_secs_f32().min(0.05)
         } else {
             // Réveil depuis l'inactivité : avancer d'une seule image nominale.
-            FRAME.as_secs_f32()
+            self.frame_interval.as_secs_f32()
         };
         self.last_frame = now;
+
+        // Flush des déplacements souris coalescés (évite 1000 Hz d'événements en file).
+        if let Some(pos) = self.pending_pointer.take() {
+            runtime.event(Event::PointerMoved(pos));
+        }
+
+        // Lissage exponentiel de la molette au rythme natif du moniteur (tau = 28 ms).
+        let scroll_dt = now.duration_since(self.scroll_last_time).as_secs_f32().min(0.05);
+        self.scroll_last_time = now;
+        let mut scroll_animating = false;
+        if self.scroll_pending.abs() > 0.25 {
+            let alpha = 1.0 - (-scroll_dt / 0.028).exp();
+            let step = self.scroll_pending * alpha;
+            runtime.event(Event::Scroll(step));
+            self.scroll_pending -= step;
+            if self.scroll_pending.abs() <= 0.25 {
+                runtime.event(Event::Scroll(self.scroll_pending));
+                self.scroll_pending = 0.0;
+            } else {
+                scroll_animating = true;
+            }
+        }
+
+        self.frame_vc_snapshot = Some(self.core.virtual_cables.snapshot());
+        self.frame_isolation = self.core.isolation.status_fast(&self.core.render, &self.core.order);
 
         let output = runtime.frame(
             size.width as f32 / scale,
@@ -516,7 +564,8 @@ impl<'a> Host<'a> {
             |ui| self.build_ui(ui),
         );
         self.runtime = Some(runtime);
-        self.animating = output.animating;
+        self.redraw_requested = false;
+        self.animating = output.animating || scroll_animating;
         if let (Some(text), Some(clipboard)) = (output.copied, self.clipboard.as_mut()) {
             // Un presse-papiers occupé ne doit pas arrêter l'application.
             let _ = clipboard.set_text(text);
@@ -537,9 +586,15 @@ impl<'a> Host<'a> {
                 };
                 let canvas = runtime.canvas();
                 let (cw, ch) = (canvas.width(), canvas.height());
-                if cw > 0 && ch > 0 {
-                    for y in 0..size.height as usize {
-                        let row = &mut buffer[y * size.width as usize..][..size.width as usize];
+                let (bw, bh) = (size.width as usize, size.height as usize);
+                if cw == bw && ch == bh {
+                    // Chemin rapide plat (auto-vectorisable) quand les dimensions correspondent.
+                    for (out, p) in buffer.iter_mut().zip(canvas.pixels().chunks_exact(4)) {
+                        *out = u32::from(p[0]) << 16 | u32::from(p[1]) << 8 | u32::from(p[2]);
+                    }
+                } else if cw > 0 && ch > 0 {
+                    for y in 0..bh {
+                        let row = &mut buffer[y * bw..][..bw];
                         let source = y.min(ch - 1) * cw;
                         for (x, out) in row.iter_mut().enumerate() {
                             let i = (source + x.min(cw - 1)) * 4;
@@ -558,13 +613,23 @@ impl<'a> Host<'a> {
         Ok(())
     }
 
+    fn request_redraw_coalesced(&mut self) {
+        if !self.redraw_requested {
+            if let Some((window, _)) = &self.window {
+                window.request_redraw();
+                self.redraw_requested = true;
+            }
+        }
+    }
+
     fn send(&mut self, event: Event) {
         if let Some(runtime) = self.runtime.as_mut() {
+            if let Some(pos) = self.pending_pointer.take() {
+                runtime.event(Event::PointerMoved(pos));
+            }
             runtime.event(event);
         }
-        if let Some((window, _)) = &self.window {
-            window.request_redraw();
-        }
+        self.request_redraw_coalesced();
     }
 
     fn keyboard(&mut self, key: &WinitKey, text: Option<&str>) {
@@ -850,7 +915,7 @@ impl<'a> Host<'a> {
         let muted = self.core.master.is_muted();
         let tracking = self.core.master.available();
         ui.keyed("master_card", |ui| {
-            ui.card(|ui| {
+            fast_card(ui, |ui| {
                 section_label(ui, "Volume master · courbe douce");
                 let big = if muted {
                     "Muet".to_string()
@@ -898,8 +963,11 @@ impl<'a> Host<'a> {
     }
 
     fn isolation_card(&mut self, ui: &mut Ui) {
-        let status = self.core.isolation.status(&self.core.render, &self.core.order);
-        let vc_driver_ready = self.core.virtual_cables.snapshot().driver_installed;
+        let status = self.frame_isolation.clone();
+        let vc_driver_ready = self
+            .frame_vc_snapshot
+            .as_ref()
+            .is_some_and(|s| s.driver_installed);
         let show_cable_shortcut = matches!(
             &status,
             IsolationStatus::AlreadyIsolated {
@@ -973,7 +1041,7 @@ impl<'a> Host<'a> {
         let mut clicked_action = false;
         let mut open_cables = false;
         ui.keyed("isolation_card", |ui| {
-            ui.card(|ui| {
+            fast_card(ui, |ui| {
                 let w = ui.available_width();
                 let action_w = action.map(|(l, _)| small_chip_w(l)).unwrap_or(0.0);
                 let title_w = (w - 10.0 - 8.0 - if action.is_some() { action_w + 8.0 } else { 0.0 })
@@ -1018,7 +1086,7 @@ impl<'a> Host<'a> {
         if let Some(sw) = self.core.active_switch.clone() {
             let mut suspend = false;
             ui.keyed("active_switch_card", |ui| {
-                ui.card(|ui| {
+                fast_card(ui, |ui| {
                     let w = ui.available_width();
                     let cw = small_chip_w("Revenir");
                     let tw = (w - 10.0 - 8.0 - cw - 8.0).max(50.0);
@@ -1059,7 +1127,7 @@ impl<'a> Host<'a> {
         let src_routes = self.core.engine.routes().len();
         let nav_label = format!("{src_routes} route{}", if src_routes > 1 { "s" } else { "" });
         let nav_clicked = ui.keyed("nav_sources", |ui| {
-            ui.card(|ui| {
+            fast_card(ui, |ui| {
                 let bw = badge_w(&nav_label);
                 let w = ui.available_width();
                 let clicked = ui.row(|ui| {
@@ -1160,7 +1228,7 @@ impl<'a> Host<'a> {
             }
 
             ui.keyed(("out_card", id.as_str()), |ui| {
-                ui.card(|ui| {
+                fast_card(ui, |ui| {
                     let w = ui.available_width();
                     let n_btns = 1 + usize::from(idx > 0) + usize::from(idx + 1 < n_ids);
                     let right_w = n_btns as f32 * 26.0 + (n_btns - 1) as f32 * 8.0;
@@ -1237,7 +1305,12 @@ impl<'a> Host<'a> {
 
                     let peak = self.smooth_peaks.entry(id.clone()).or_insert(0.0);
                     let live = ctl.peak();
-                    *peak = if live >= *peak { live } else { *peak * 0.86 };
+                    *peak = if live >= *peak {
+                        live
+                    } else {
+                        let decayed = *peak * 0.86;
+                        if decayed < 1e-4 { 0.0 } else { decayed }
+                    };
                     mini_meter(ui, *peak, accent, w, 3.0);
                 })
             });
@@ -1261,7 +1334,7 @@ impl<'a> Host<'a> {
                 let mut drop_it = false;
                 let mut open = false;
                 ui.keyed(("failed_card", id.as_str()), |ui| {
-                    ui.card(|ui| {
+                    fast_card(ui, |ui| {
                         let w = ui.available_width();
                         let r = link_text(ui, w, &name, 12.0, Weight::Semibold, TEXT);
                         if r.clicked {
@@ -1357,7 +1430,7 @@ impl<'a> Host<'a> {
         section_label(ui, "Système");
         let start_tip = "Supprime le délai artificiel Windows Explorer (~10 s) au démarrage de session (HKCU\\...\\Explorer\\Serialize\\StartupDelayInMSec = 0 et WaitForIdleState = 0, sans droits admin). S'applique à toutes vos apps en démarrage HKCU\\Run.";
         ui.keyed("system_card", |ui| {
-            ui.card(|ui| {
+            fast_card(ui, |ui| {
                 if toggle_row(ui, "Démarrer avec Windows", self.core.autostart, None).is_some() {
                     self.toggle_autostart();
                 }
@@ -1481,7 +1554,7 @@ impl<'a> Host<'a> {
     }
 
     fn remove_output(&mut self, id: &str) {
-        self.core.engine.stop_output(id);
+        self.core.engine.stop_output_detached(id);
         self.core.order.retain(|x| x != id);
         self.smooth_peaks.remove(id);
         self.alias_edits.remove(id);
@@ -1635,9 +1708,8 @@ impl<'a> Host<'a> {
             .max(300.0)
             .min(h - 24.0);
         let panel = Rect::new((w - pw) * 0.5, (h - ph) * 0.5, pw, ph);
-        ui.shadow(panel, 18.0, 14.0, 40.0, Color::BLACK.alpha(0.5));
         ui.fill(panel, 18.0, CARD);
-        ui.stroke(panel, 18.0, 1.0, BORDER);
+        ui.stroke(panel, 18.0, 1.5, alpha(ACCENT, 95));
 
         let mut close = self.escape_pressed;
         self.escape_pressed = false;
@@ -1876,9 +1948,12 @@ impl<'a> Host<'a> {
             default_name,
             suggested_sink,
             ..
-        } = self.core.isolation.status(&self.core.render, &self.core.order)
+        } = self.frame_isolation.clone()
         {
-            let vc_driver_ready = self.core.virtual_cables.snapshot().driver_installed;
+            let vc_driver_ready = self
+                .frame_vc_snapshot
+                .as_ref()
+                .is_some_and(|s| s.driver_installed);
             let use_dfw_cable = vc_driver_ready
                 && suggested_sink
                     .as_ref()
@@ -1968,7 +2043,7 @@ impl<'a> Host<'a> {
             let delete_r = !route.target.is_system();
 
             ui.keyed(("route_card", route.id.as_str()), |ui| {
-                ui.card(|ui| {
+                fast_card(ui, |ui| {
                     let w = ui.available_width();
                     let bw = badge_w(status_lbl);
                     let mute_w = small_chip_w(mute_lbl);
@@ -2041,7 +2116,7 @@ impl<'a> Host<'a> {
 
         // --- Applications audio détectées
         ui.keyed("apps_card", |ui| {
-            ui.card(|ui| {
+            fast_card(ui, |ui| {
                 let w = ui.available_width();
                 ui.row(|ui| {
                     let cw = small_chip_w("Rafraîchir");
@@ -2167,7 +2242,7 @@ impl<'a> Host<'a> {
 
         // --- Entrées virtuelles, micros et loopbacks
         ui.keyed("inputs_card", |ui| {
-            ui.card(|ui| {
+            fast_card(ui, |ui| {
                 section_label(ui, "Ajouter une entrée virtuelle, micro ou loopback");
                 let mut add_target: Option<CaptureTarget> = None;
                 ui.wrap(|ui| {
@@ -2210,7 +2285,7 @@ impl<'a> Host<'a> {
         let mut toggle_global = false;
 
         ui.keyed("switcher_card", |ui| {
-            ui.card(|ui| {
+            fast_card(ui, |ui| {
                 let w = ui.available_width();
                 ui.row(|ui| {
                     let tw = (w - 46.0 - 8.0).max(80.0);
@@ -2430,7 +2505,10 @@ impl<'a> Host<'a> {
     }
 
     fn virtual_cables_card(&mut self, ui: &mut Ui) {
-        let snap = self.core.virtual_cables.snapshot();
+        let snap = self
+            .frame_vc_snapshot
+            .clone()
+            .unwrap_or_else(|| self.core.virtual_cables.snapshot());
         let tone_color = |t: StatusTone| match t {
             StatusTone::Ok => OK,
             StatusTone::Pending => WARN,
@@ -2454,7 +2532,7 @@ impl<'a> Host<'a> {
         let mut do_uninstall_svc = false;
 
         ui.keyed("vc_card", |ui| {
-            ui.card(|ui| {
+            fast_card(ui, |ui| {
                 let w = ui.available_width();
                 ui.wrap(|ui| {
                     section_label(ui, "Câbles virtuels intégrés (USB Audio 2.0)");
@@ -2760,7 +2838,7 @@ impl<'a> Host<'a> {
         let mut retry = false;
         let mut drop_it = false;
         ui.keyed(("failed_view", id), |ui| {
-            ui.card(|ui| {
+            fast_card(ui, |ui| {
                 let w = ui.available_width();
                 let _ = text_fixed(ui, w, &name, 21.0, Weight::Semibold, TEXT);
                 let _ = text_fixed(ui, w, &full, 11.5, Weight::Regular, DIM);
@@ -2951,7 +3029,7 @@ impl<'a> Host<'a> {
 
         // Volume & balance.
         ui.keyed(("vol_card", id), |ui| {
-            ui.card(|ui| {
+            fast_card(ui, |ui| {
                 let w = ui.available_width();
                 let gain = ctl.gain();
                 let muted = ctl.mute();
@@ -3033,7 +3111,7 @@ impl<'a> Host<'a> {
 
         // EQ 5 bandes & filtres crossover.
         ui.keyed(("eq_card", id), |ui| {
-            ui.card(|ui| {
+            fast_card(ui, |ui| {
                 let w = ui.available_width();
                 let cw = small_chip_w("Réinitialiser");
                 ui.row(|ui| {
@@ -3381,7 +3459,7 @@ impl<'a> Host<'a> {
 
         // Générateur de signal de test.
         ui.keyed(("test_card", id), |ui| {
-            ui.card(|ui| {
+            fast_card(ui, |ui| {
                 ui.wrap(|ui| {
                     section_label(ui, "Test & calibration");
                     let cur = ctl.test_signal();
@@ -3422,7 +3500,7 @@ impl<'a> Host<'a> {
             "Journal récent, mise à jour et informations techniques de DFW Audio Router.",
         );
         ui.keyed("diag_card", |ui| {
-            ui.card(|ui| {
+            fast_card(ui, |ui| {
                 let w = ui.available_width();
                 let install_kind = updater::InstallKind::detect();
                 let ver = format!(
@@ -3835,8 +3913,23 @@ impl<'a> Host<'a> {
             self.core.request_apps();
         }
         self.core.autosave_settings();
-        if let Some((window, _)) = &self.window {
-            window.request_redraw();
+        let any_peak_active = self.core.order.iter().any(|id| {
+            let live = self
+                .core
+                .engine
+                .output_control(id)
+                .map(|c| c.peak())
+                .unwrap_or(0.0);
+            let smooth = self.smooth_peaks.get(id).copied().unwrap_or(0.0);
+            live > 1e-4 || smooth > 1e-4
+        });
+        let has_toast = self.core.toast.is_some();
+        let has_bg_work = self.update_rx.is_some()
+            || self.download_rx.is_some()
+            || self.core.devices_refreshing
+            || self.core.apps_refreshing;
+        if any_peak_active || has_toast || has_bg_work || self.scroll_pending.abs() > 0.25 {
+            self.request_redraw_coalesced();
         }
 
         if self.main_hwnd == 0 {
@@ -3904,12 +3997,10 @@ impl<'a> Host<'a> {
         }
         let next_tick = self.last_tick + interval;
         if self.animating {
-            let next_frame = self.last_frame + FRAME;
+            let next_frame = self.last_frame + self.frame_interval;
             let wake = next_tick.min(next_frame);
             if Instant::now() >= wake {
-                if let Some((window, _)) = &self.window {
-                    window.request_redraw();
-                }
+                self.request_redraw_coalesced();
                 events.set_control_flow(ControlFlow::WaitUntil(next_tick));
             } else {
                 events.set_control_flow(ControlFlow::WaitUntil(wake));
@@ -3975,33 +4066,54 @@ impl ApplicationHandler<UserEvent> for Host<'_> {
             | WindowEvent::Occluded(false)
             | WindowEvent::Focused(true) => {
                 self.exposed = true;
-                if let Some((window, _)) = &self.window {
-                    window.request_redraw();
-                }
+                self.request_redraw_coalesced();
             }
             // Le relâchement peut ne jamais arriver quand une autre fenêtre prend le focus.
-            WindowEvent::Focused(false) => self.send(Event::PointerCancel),
+            WindowEvent::Focused(false) => {
+                self.scroll_pending = 0.0;
+                self.send(Event::PointerCancel);
+            }
             WindowEvent::CursorMoved { position, .. } => {
-                self.send(Event::PointerMoved(vec2(
+                self.pending_pointer = Some(vec2(
                     position.x as f32 / scale,
                     position.y as f32 / scale,
-                )));
+                ));
+                self.request_redraw_coalesced();
             }
-            WindowEvent::CursorLeft { .. } => self.send(Event::PointerLeft),
+            WindowEvent::CursorLeft { .. } => {
+                self.pending_pointer = None;
+                self.send(Event::PointerLeft);
+            }
             WindowEvent::MouseInput {
                 state,
                 button: MouseButton::Left,
                 ..
-            } => self.send(match state {
-                ElementState::Pressed => Event::PointerDown,
-                ElementState::Released => Event::PointerUp,
-            }),
+            } => {
+                if matches!(state, ElementState::Pressed) {
+                    self.scroll_pending = 0.0;
+                }
+                self.send(match state {
+                    ElementState::Pressed => Event::PointerDown,
+                    ElementState::Released => Event::PointerUp,
+                });
+            }
             WindowEvent::MouseWheel { delta, .. } => {
-                let dy = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => y * 48.0,
-                    MouseScrollDelta::PixelDelta(p) => p.y as f32 / scale,
-                };
-                self.send(Event::Scroll(-dy));
+                match delta {
+                    MouseScrollDelta::LineDelta(_, y) => {
+                        let target = -y * 78.0;
+                        if self.scroll_pending * target < 0.0 {
+                            self.scroll_pending = 0.0;
+                        }
+                        let immediate = target * 0.35;
+                        self.scroll_pending += target * 0.65;
+                        self.scroll_last_time = Instant::now();
+                        self.send(Event::Scroll(immediate));
+                    }
+                    MouseScrollDelta::PixelDelta(p) => {
+                        self.scroll_pending = 0.0;
+                        self.send(Event::Scroll(-(p.y as f32 / scale)));
+                    }
+                }
             }
             WindowEvent::Touch(touch) => {
                 let at = vec2(

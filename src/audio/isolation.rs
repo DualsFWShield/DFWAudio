@@ -221,6 +221,31 @@ impl IsolationManager {
         self.previous_default_id = id;
     }
 
+    /// Version rapide sans appel COM sur le thread UI : si `render` n'a pas encore
+    /// été énuméré, renvoie `NoDefaultDevice` au lieu de bloquer sur `CoCreateInstance`.
+    pub fn status_fast(&self, render: &[DeviceInfo], active_output_ids: &[String]) -> IsolationStatus {
+        let Some(def) = render.iter().find(|d| d.is_default) else {
+            return IsolationStatus::NoDefaultDevice;
+        };
+        if active_output_ids.contains(&def.id) {
+            IsolationStatus::DoublePlaybackRisk {
+                default_id: def.id.clone(),
+                default_name: def.short_name(),
+                suggested_sink: pick_sink_candidate(render, active_output_ids),
+            }
+        } else {
+            IsolationStatus::AlreadyIsolated {
+                sink_name: def.short_name(),
+                is_virtual: def.is_virtual,
+                managed: self
+                    .active_sink
+                    .as_ref()
+                    .map(|s| s.device_id == def.id)
+                    .unwrap_or(false),
+            }
+        }
+    }
+
     pub fn status(&self, render: &[DeviceInfo], active_output_ids: &[String]) -> IsolationStatus {
         let default_dev = render.iter().find(|d| d.is_default).cloned();
         let Some(def) = default_dev else {

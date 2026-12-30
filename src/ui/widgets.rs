@@ -3,9 +3,174 @@
 
 use super::theme::*;
 pub use crate::audio::volume::{gain_to_db, master_slider_to_gain, output_slider_to_gain};
-use crate::filter::{response_curve, ChainParams};
+use crate::filter::{chain_coeffs, ChainParams, FilterSlope, EQ_BANDS};
 use peak_rust::prelude::*;
 use peak_rust::render::{ellipsize, line_height, measure, wrap, Shape};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+
+// ---------------------------------------------------------------- Caches UI (vidés à la fermeture vers le tray)
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ChainKey {
+    hpf_on: bool,
+    hpf_hz: u32,
+    hpf_slope: u8,
+    lpf_on: bool,
+    lpf_hz: u32,
+    lpf_slope: u8,
+    notch_on: bool,
+    notch_hz: u32,
+    notch_gain_db: u32,
+    notch_q: u32,
+    eq_on: bool,
+    bands: [(u32, u32, u32); EQ_BANDS],
+    sample_rate: u32,
+}
+
+impl ChainKey {
+    fn new(p: &ChainParams, sample_rate: u32) -> Self {
+        let slope_u8 = |s: FilterSlope| s.to_u8();
+        Self {
+            hpf_on: p.hpf_on,
+            hpf_hz: p.hpf_hz.to_bits(),
+            hpf_slope: slope_u8(p.hpf_slope),
+            lpf_on: p.lpf_on,
+            lpf_hz: p.lpf_hz.to_bits(),
+            lpf_slope: slope_u8(p.lpf_slope),
+            notch_on: p.notch_on,
+            notch_hz: p.notch_hz.to_bits(),
+            notch_gain_db: p.notch_gain_db.to_bits(),
+            notch_q: p.notch_q.to_bits(),
+            eq_on: p.eq_on,
+            bands: p.bands.map(|b| (b.freq_hz.to_bits(), b.gain_db.to_bits(), b.q.to_bits())),
+            sample_rate,
+        }
+    }
+}
+
+thread_local! {
+    static TEXT_MEASURE_CACHE: RefCell<HashMap<(u64, u32, Weight), f32>> = RefCell::new(HashMap::new());
+    static CARD_HEIGHT_CACHE: RefCell<HashMap<Id, (u32, f32)>> = RefCell::new(HashMap::new());
+    static EQ_CURVE_CACHE: RefCell<Option<(ChainKey, Vec<(f32, f32)>)>> = const { RefCell::new(None) };
+}
+
+/// Libère les caches mémoire UI lorsque la fenêtre est détruite (mode tray).
+pub fn clear_ui_caches() {
+    TEXT_MEASURE_CACHE.with(|c| c.borrow_mut().clear());
+    CARD_HEIGHT_CACHE.with(|c| c.borrow_mut().clear());
+    EQ_CURVE_CACHE.with(|c| *c.borrow_mut() = None);
+}
+
+fn measure_cached(s: &str, size: f32, weight: Weight) -> f32 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    s.hash(&mut hasher);
+    let key = (hasher.finish(), size.to_bits(), weight);
+    TEXT_MEASURE_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if let Some(&w) = map.get(&key) {
+            return w;
+        }
+        let w = measure(s, size, weight);
+        if map.len() >= 1024 {
+            map.clear();
+        }
+        map.insert(key, w);
+        w
+    })
+}
+
+/// Carte sans ombre floutée (`Shape::Shadow` de `peak-rust` coûte ~6 `powf` par pixel
+/// en CPU monothread sur un halo de 39 px). Mêmes marges et rayon que `ui.card()`.
+#[track_caller]
+pub fn fast_card<R>(ui: &mut Ui<'_>, f: impl FnOnce(&mut Ui<'_>) -> R) -> R {
+    const PAD: f32 = 20.0;
+    const RADIUS: f32 = 14.0;
+    let id = ui.id();
+    let avail = ui.available();
+    let width_key = avail.w.round() as u32;
+    let est_h = CARD_HEIGHT_CACHE.with(|cache| {
+        cache
+            .borrow()
+            .get(&id)
+            .filter(|(wk, _)| *wk == width_key)
+            .map(|&(_, h)| h)
+            .unwrap_or(80.0)
+    });
+    let est_rect = Rect::new(avail.x, avail.y, avail.w, est_h);
+    ui.fill(est_rect, RADIUS, CARD);
+    ui.stroke(est_rect, RADIUS, 1.0, BORDER);
+    let inner = Rect::new(
+        avail.x + PAD,
+        avail.y + PAD,
+        (avail.w - PAD * 2.0).max(0.0),
+        (f32::MAX / 4.0).max(0.0),
+    );
+    let gap = ui.theme().gap;
+    let (out, used_h) = ui.at(inner, |ui| {
+        let out = f(ui);
+        let after_y = ui.available().y;
+        let used_h = if after_y > inner.y {
+            (after_y - inner.y - gap).max(0.0)
+        } else {
+            0.0
+        };
+        (out, used_h)
+    });
+    let real_h = (used_h + PAD * 2.0).max(40.0);
+    if (real_h - est_h).abs() > 0.5 {
+        CARD_HEIGHT_CACHE.with(|cache| {
+            let mut map = cache.borrow_mut();
+            if map.len() >= 512 {
+                map.clear();
+            }
+            map.insert(id, (width_key, real_h));
+        });
+        ui.request_animation();
+    }
+    let _ = ui.allocate(vec2(avail.w, real_h));
+    out
+}
+
+fn cached_response_curve(params: &ChainParams, sample_rate: u32) -> Vec<(f32, f32)> {
+    let key = ChainKey::new(params, sample_rate);
+    EQ_CURVE_CACHE.with(|cache| {
+        let mut slot = cache.borrow_mut();
+        if let Some((ref k, ref curve)) = *slot {
+            if *k == key {
+                return curve.clone();
+            }
+        }
+        let sr = sample_rate as f32;
+        let coeffs = chain_coeffs(params, sr);
+        let base_pts = 112usize;
+        let mut freqs = Vec::with_capacity(base_pts + 20);
+        for i in 0..base_pts {
+            let t = i as f32 / (base_pts - 1) as f32;
+            freqs.push(20.0 * (1000.0f32).powf(t));
+        }
+        if params.notch_on {
+            // Densifie autour du notch pour conserver une encoche très nette.
+            let center = params.notch_hz.clamp(20.0, 20_000.0);
+            for k in -9i32..=9 {
+                let f = (center * 2f32.powf(k as f32 / 14.0)).clamp(20.0, 20_000.0);
+                freqs.push(f);
+            }
+            freqs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            freqs.dedup_by(|a, b| (*a - *b).abs() / b.max(1.0) < 0.004);
+        }
+        let curve: Vec<(f32, f32)> = freqs
+            .into_iter()
+            .map(|f| {
+                let db = coeffs.iter().map(|c| c.magnitude_db(f, sr)).sum();
+                (f, db)
+            })
+            .collect();
+        *slot = Some((key, curve.clone()));
+        curve
+    })
+}
 
 // ---------------------------------------------------------------- Texte
 
@@ -65,15 +230,15 @@ pub fn push_right(ui: &mut Ui, right_w: f32) {
 // ---------------------------------------------------------------- Puces & badges
 
 pub fn chip_w(label: &str) -> f32 {
-    measure(label, 12.5, Weight::Medium).ceil() + 20.0
+    measure_cached(label, 12.5, Weight::Medium).ceil() + 20.0
 }
 
 pub fn small_chip_w(label: &str) -> f32 {
-    measure(label, 11.5, Weight::Medium).ceil() + 16.0
+    measure_cached(label, 11.5, Weight::Medium).ceil() + 16.0
 }
 
 pub fn badge_w(label: &str) -> f32 {
-    measure(label, 10.5, Weight::Semibold).ceil() + 14.0
+    measure_cached(label, 10.5, Weight::Semibold).ceil() + 14.0
 }
 
 /// Puce cliquable (hauteur 28).
@@ -215,15 +380,29 @@ pub fn dot(ui: &mut Ui, diameter: f32, color: Color) {
     );
 }
 
-/// Interrupteur peak-rust ; renvoie `Some(nouvelle_valeur)` s'il a été basculé.
-pub fn compact_toggle(ui: &mut Ui, value: bool) -> Option<bool> {
-    let mut v = value;
-    let r = Toggle::new(&mut v).show(ui);
-    if r.changed {
-        Some(v)
-    } else {
-        None
+/// Interrupteur léger sans ombre portée CPU (`Shape::Shadow`), même gabarit `46×28`.
+#[track_caller]
+pub fn compact_toggle(ui: &mut Ui<'_>, value: bool) -> Option<bool> {
+    const W: f32 = 46.0;
+    const H: f32 = 28.0;
+    let id = ui.id();
+    let rect = ui.allocate(vec2(W, 32.0));
+    let response = ui.interact(id, rect);
+    let next = if response.clicked { !value } else { value };
+    let on = ui.animate(id, 0, if next { 1.0 } else { 0.0 }, SpringKind::Snappy);
+    let t = on.clamp(0.0, 1.0);
+    let track = Rect::new(rect.x, rect.center().y - H * 0.5, W, H);
+    ui.fill(track, H * 0.5, HOVER.mix(ACCENT, t));
+    ui.stroke(track, H * 0.5, 1.0, BORDER);
+
+    let knob_d = H - 6.0;
+    let travel = W - 6.0 - knob_d;
+    let knob = Rect::new(track.x + 3.0 + travel * t, track.y + 3.0, knob_d, knob_d);
+    ui.fill(knob, knob_d * 0.5, Color::WHITE.mix(ON_ACCENT, t));
+    if ui.focus_ring_visible(id) {
+        ui.stroke(track.expand(3.0), H * 0.5 + 3.0, 2.0, ACCENT);
     }
+    response.clicked.then_some(next)
 }
 
 // ---------------------------------------------------------------- Logo
@@ -529,26 +708,29 @@ pub fn eq_graph(ui: &mut Ui, params: &ChainParams, accent: Color, height: f32) -
         );
     }
 
-    // Courbe + aire entre la courbe et la ligne 0 dB (résolution élevée pour les encoches fines).
-    let curve = response_curve(params, crate::hub::SAMPLE_RATE as f32, 320);
+    // Courbe cachée + aire par bandes verticales O(1) (remplace le polygone 322 sommets O(px*N)).
+    let curve = cached_response_curve(params, crate::hub::SAMPLE_RATE);
     let pts: Vec<Vec2> = curve.iter().map(|(f, db)| vec2(fx(*f), fy(*db))).collect();
     let y0 = fy(0.0);
     if pts.len() >= 2 {
-        let mut polygon = pts.clone();
-        polygon.push(vec2(plot.right(), y0));
-        polygon.push(vec2(plot.x, y0));
-        ui.push(Shape::Polygon {
-            points: polygon,
-            paint: alpha(accent, 46).into(),
-        });
-        ui.push(Shape::Path {
-            lines: vec![pts.clone()],
-            width: 7.0,
-            color: alpha(accent, 26),
-        });
+        let fill_col = alpha(accent, 42);
+        for seg in pts.windows(2) {
+            let (p0, p1) = (seg[0], seg[1]);
+            let x = p0.x;
+            let w = (p1.x - p0.x + 0.6).max(1.0);
+            let ym = (p0.y + p1.y) * 0.5;
+            let (top, h) = if ym < y0 {
+                (ym, y0 - ym)
+            } else {
+                (y0, ym - y0)
+            };
+            if h > 0.5 {
+                ui.fill(Rect::new(x, top, w, h), 0.0, fill_col);
+            }
+        }
         ui.push(Shape::Path {
             lines: vec![pts],
-            width: 2.2,
+            width: 2.3,
             color: accent,
         });
     }
@@ -643,4 +825,31 @@ pub fn fmt_ms(v: f32) -> String {
 /// Lignes d'un texte replié (pour calculer une hauteur de carte explicite).
 pub fn wrapped_lines(s: &str, size: f32, weight: Weight, width: f32) -> usize {
     wrap(s, size, weight, width.max(1.0)).len().max(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_card_and_eq_graph_render_and_cache() {
+        let mut rt = Runtime::new(theme());
+        let mut params = ChainParams::default();
+        params.notch_on = true;
+        params.notch_hz = 160.0;
+        params.notch_gain_db = -14.0;
+        params.notch_q = 10.0;
+        let _ = rt.frame(800.0, 500.0, 1.0, 0.016, |ui| {
+            fast_card(ui, |ui| {
+                let _ = eq_graph(ui, &params, ACCENT, 196.0);
+                let _ = compact_toggle(ui, true);
+            });
+        });
+        let cached = cached_response_curve(&params, crate::hub::SAMPLE_RATE);
+        assert!(cached.len() > 112);
+        clear_ui_caches();
+        assert!(TEXT_MEASURE_CACHE.with(|c| c.borrow().is_empty()));
+        assert!(CARD_HEIGHT_CACHE.with(|c| c.borrow().is_empty()));
+        assert!(EQ_CURVE_CACHE.with(|c| c.borrow().is_none()));
+    }
 }
