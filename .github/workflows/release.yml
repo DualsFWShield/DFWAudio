@@ -35,9 +35,6 @@ jobs:
       - name: Tests unitaires
         run: cargo test --workspace --lib --locked
 
-      - name: Build release
-        run: cargo build --release --locked
-
       - name: Déterminer la version et le nom de la release
         id: meta
         shell: pwsh
@@ -48,14 +45,25 @@ jobs:
           if ("${{ github.ref_type }}" -eq "tag") {
             $tag = "${{ github.ref_name }}"
             $name = "DFW Audio Router $tag"
+            $buildNum = ""
           } else {
             $tag = "v$version-build.${{ github.run_number }}"
             $name = "DFW Audio Router v$version (build ${{ github.run_number }})"
+            $buildNum = "${{ github.run_number }}"
           }
           "tag=$tag" >> $env:GITHUB_OUTPUT
           "name=$name" >> $env:GITHUB_OUTPUT
           "version=$version" >> $env:GITHUB_OUTPUT
+          "build_number=$buildNum" >> $env:GITHUB_OUTPUT
           Write-Host "Release : $name (tag $tag)"
+
+      - name: Build release
+        shell: pwsh
+        run: |
+          if ("${{ steps.meta.outputs.build_number }}") {
+            $env:DFW_BUILD_NUMBER = "${{ steps.meta.outputs.build_number }}"
+          }
+          cargo build --release --locked
 
       - name: Vérifier l'exécutable
         shell: pwsh

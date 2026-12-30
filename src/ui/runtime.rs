@@ -35,8 +35,8 @@ use dfw_virtual_cables::embedded::EmbeddedController;
 
 pub(super) const AUTOSAVE_DELAY: Duration = Duration::from_millis(700);
 pub(super) const APPS_POLL_INTERVAL: Duration = Duration::from_millis(1800);
-const HEADLESS_APPS_POLL_INTERVAL: Duration = Duration::from_millis(2500);
-const HEADLESS_BOOT_RETRY_INTERVAL: Duration = Duration::from_millis(1000);
+pub(super) const HEADLESS_APPS_POLL_INTERVAL: Duration = Duration::from_millis(2500);
+pub(super) const HEADLESS_BOOT_RETRY_INTERVAL: Duration = Duration::from_millis(1000);
 
 /// Signal de réveil interchangeable entre la boucle headless et `egui::Context`.
 #[derive(Clone, Default)]
@@ -246,6 +246,8 @@ pub(super) struct AppCore {
     pub(super) start_minimized: bool,
     pub(super) auto_isolate: bool,
     pub(super) global_hotkeys: bool,
+    pub(super) auto_check_updates: bool,
+    pub(super) update_checked_once: bool,
     pub(super) device_switcher_enabled: bool,
     pub(super) switch_rules: Vec<SwitchRule>,
     pub(super) active_switch: Option<ActiveSwitch>,
@@ -282,6 +284,7 @@ impl AppCore {
         let mut cfg_start_min = true;
         let mut auto_isolate = false;
         let mut global_hotkeys = true;
+        let mut auto_check_updates = true;
         let mut device_switcher_enabled = true;
         let mut switch_rules = Vec::new();
         let mut window_size = None;
@@ -297,6 +300,7 @@ impl AppCore {
             cfg_start_min = s.start_minimized;
             auto_isolate = s.auto_isolate;
             global_hotkeys = s.global_hotkeys;
+            auto_check_updates = s.auto_check_updates;
             device_switcher_enabled = s.device_switcher_enabled;
             switch_rules = s.switch_rules.clone();
             window_size = s.window_size;
@@ -363,6 +367,8 @@ impl AppCore {
             start_minimized: cfg_start_min,
             auto_isolate,
             global_hotkeys,
+            auto_check_updates,
+            update_checked_once: false,
             device_switcher_enabled,
             switch_rules,
             active_switch: None,
@@ -1273,6 +1279,7 @@ impl AppCore {
             start_minimized: self.start_minimized,
             auto_isolate: self.auto_isolate,
             global_hotkeys: self.global_hotkeys,
+            auto_check_updates: self.auto_check_updates,
             device_switcher_enabled: self.device_switcher_enabled,
             switch_rules,
             window_size: self.window_size,
@@ -1903,6 +1910,48 @@ impl AppCore {
         self.engine.upsert_route(spec);
     }
 
+    /// Exécute un cycle de maintenance arrière-plan (0 fenêtre) et renvoie le
+    /// délai maximal avant le prochain réveil utile (jusqu'à 60 s, ~0 % CPU).
+    pub(super) fn step_headless_background(&mut self) -> Duration {
+        self.poll_background_events(true, true);
+
+        let now = Instant::now();
+        let mut timeout = Duration::from_secs(60);
+
+        if self.engine.has_individual_app_routes() {
+            self.drain_apps();
+            if !self.apps_refreshing {
+                let elapsed = self.apps_last_poll.elapsed();
+                if elapsed >= HEADLESS_APPS_POLL_INTERVAL {
+                    self.request_apps();
+                } else {
+                    timeout = timeout.min(HEADLESS_APPS_POLL_INTERVAL - elapsed);
+                }
+            }
+        }
+
+        if self.pending_restore.is_some() && !self.devices_refreshing {
+            if now >= self.boot_retry_at {
+                self.boot_retry_at = now + HEADLESS_BOOT_RETRY_INTERVAL;
+                self.request_devices(false, true);
+            } else {
+                timeout = timeout.min(self.boot_retry_at - now);
+            }
+        }
+
+        if let Some(wait) = self.next_failed_retry_wait() {
+            timeout = timeout.min(wait);
+        }
+
+        self.autosave_settings();
+        if let Some(since) = self.save_dirty_since {
+            let rem = AUTOSAVE_DELAY.saturating_sub(since.elapsed());
+            timeout = timeout.min(rem);
+        }
+
+        timeout
+    }
+
     pub(super) fn shutdown(&mut self) {
         if !self.shutdown_done {
             self.save_if_dirty();
@@ -1969,41 +2018,7 @@ pub(super) fn run_headless_loop(core: &mut AppCore) -> HeadlessExit {
             }
         }
 
-        core.poll_background_events(true, true);
-
-        let now = Instant::now();
-        let mut timeout = Duration::from_secs(60);
-
-        if core.engine.has_individual_app_routes() {
-            core.drain_apps();
-            if !core.apps_refreshing {
-                let elapsed = core.apps_last_poll.elapsed();
-                if elapsed >= HEADLESS_APPS_POLL_INTERVAL {
-                    core.request_apps();
-                } else {
-                    timeout = timeout.min(HEADLESS_APPS_POLL_INTERVAL - elapsed);
-                }
-            }
-        }
-
-        if core.pending_restore.is_some() && !core.devices_refreshing {
-            if now >= core.boot_retry_at {
-                core.boot_retry_at = now + HEADLESS_BOOT_RETRY_INTERVAL;
-                core.request_devices(false, true);
-            } else {
-                timeout = timeout.min(core.boot_retry_at - now);
-            }
-        }
-
-        if let Some(wait) = core.next_failed_retry_wait() {
-            timeout = timeout.min(wait);
-        }
-
-        core.autosave_settings();
-        if let Some(since) = core.save_dirty_since {
-            let rem = AUTOSAVE_DELAY.saturating_sub(since.elapsed());
-            timeout = timeout.min(rem);
-        }
+        let timeout = core.step_headless_background();
 
         match wake_rx.recv_timeout(timeout) {
             Ok(()) | Err(RecvTimeoutError::Timeout) => {}

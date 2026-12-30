@@ -20,7 +20,7 @@ use crate::filter::{
 use crate::logger;
 use crate::settings::{Profile, Settings};
 use crate::tray::TrayAction;
-use crate::updater::{self, UpdateStatus};
+use crate::updater::{self, DownloadEvent, ReleaseUpdate, UpdateStatus};
 use crossbeam_channel::{unbounded, Receiver};
 use dfw_virtual_cables::embedded::{CableRunMode, ServiceState, StatusTone};
 use peak_rust::prelude::*;
@@ -33,6 +33,7 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::num::NonZeroU32;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -43,7 +44,6 @@ use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key as WinitKey, ModifiersState, NamedKey};
-use winit::platform::run_on_demand::EventLoopExtRunOnDemand;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{CursorIcon as WinitCursor, Icon as WinitWindowIcon, Window, WindowId};
 
@@ -61,6 +61,71 @@ enum UpdateCheckState {
     Idle,
     Checking,
     Done(Result<UpdateStatus, String>),
+    Downloading {
+        release: ReleaseUpdate,
+        downloaded: u64,
+        total: u64,
+        cancel: Arc<AtomicBool>,
+    },
+    Installing {
+        latest: String,
+    },
+    DownloadError {
+        release: ReleaseUpdate,
+        message: String,
+    },
+}
+
+const fn colorref(c: Color) -> u32 {
+    (c.r as u32) | ((c.g as u32) << 8) | ((c.b as u32) << 16)
+}
+
+/// Colore la barre de titre et la bordure Windows 11/10 via DWM pour fondre
+/// l'entête système dans le bandeau supérieur de l'application (`PANEL`).
+fn apply_titlebar_theme(hwnd: isize) {
+    #[cfg(windows)]
+    if hwnd != 0 {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::Graphics::Dwm::{
+            DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+        };
+        let h = HWND(hwnd as _);
+        let dark: i32 = 1;
+        let caption = colorref(PANEL);
+        let text = colorref(TEXT);
+        let border = colorref(BORDER);
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                h,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                (&dark as *const i32).cast(),
+                std::mem::size_of::<i32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                h,
+                DWMWA_CAPTION_COLOR,
+                (&caption as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                h,
+                DWMWA_TEXT_COLOR,
+                (&text as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                h,
+                DWMWA_BORDER_COLOR,
+                (&border as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
+    }
+}
+
+fn fmt_mb(bytes: u64) -> String {
+    format!("{:.1} Mo", bytes as f64 / (1024.0 * 1024.0)).replace('.', ",")
 }
 
 // ---------------------------------------------------------------- petits utilitaires de mise en page
@@ -204,8 +269,13 @@ struct Host<'a> {
     escape_pressed: bool,
     show_diagnostics: bool,
     update_state: UpdateCheckState,
+    update_silent: bool,
     update_rx: Option<Receiver<Result<UpdateStatus, String>>>,
-    hide_requested: bool,
+    download_rx: Option<Receiver<DownloadEvent>>,
+    ui_hidden: bool,
+    awaiting_destroy: bool,
+    destroy_deadline: Option<Instant>,
+    headless_next_wake: Instant,
     quit_requested: bool,
     main_hwnd: isize,
 }
@@ -255,20 +325,26 @@ impl<'a> Host<'a> {
             escape_pressed: false,
             show_diagnostics: false,
             update_state: UpdateCheckState::Idle,
+            update_silent: false,
             update_rx: None,
-            hide_requested: false,
+            download_rx: None,
+            ui_hidden: false,
+            awaiting_destroy: false,
+            destroy_deadline: None,
+            headless_next_wake: now,
             quit_requested: false,
             main_hwnd,
         }
     }
 
-    fn hide_to_tray(&mut self, events: &ActiveEventLoop) {
-        if self.hide_requested {
-            return;
-        }
-        if let Some((window, _)) = self.window.as_ref() {
+    /// Masque puis libère la fenêtre, la surface `softbuffer`, le `Runtime`
+    /// `peak-rust` (canvas + cache de glyphes) et le presse-papiers.
+    /// `winit` détruit le HWND au tour suivant via `DESTROY_MSG_ID` : il faut
+    /// rester dans l'`EventLoop` jusqu'à `WindowEvent::Destroyed`.
+    fn destroy_ui(&mut self) {
+        if let Some((window, surface)) = self.window.take() {
             if window.is_minimized() != Some(true) {
-                let (size, pos) = window_logical_geometry(window);
+                let (size, pos) = window_logical_geometry(&window);
                 if size.is_some() {
                     self.core.window_size = size;
                 }
@@ -276,19 +352,65 @@ impl<'a> Host<'a> {
                     self.core.window_pos = pos;
                 }
             }
+            window.set_visible(false);
+            drop(surface);
+            drop(window);
+            self.awaiting_destroy = true;
         }
         self.core.save_if_dirty();
-        self.hide_requested = true;
-        // Détruit intégralement la fenêtre, la surface softbuffer, le Runtime peak-rust
-        // (canvas + cache de glyphes) et le presse-papiers pour libérer la RAM.
-        self.window = None;
         self.runtime = None;
         self.clipboard = None;
+        self.animating = false;
+        self.exposed = false;
+        self.modifiers = ModifiersState::empty();
+        self.smooth_peaks.clear();
+        self.smooth_peaks.shrink_to_fit();
+        self.alias_edits.clear();
+        self.alias_edits.shrink_to_fit();
+        self.core.capture.clear();
+        self.core.capture.shrink_to_fit();
         self.main_hwnd = 0;
         crate::tray::set_main_window(0);
         self.core.virtual_cables.set_main_window(0);
-        logger::info("Fenêtre détruite (mode arrière-plan tray, RAM libérée).");
-        events.exit();
+    }
+
+    fn hide_to_tray(&mut self) {
+        if self.ui_hidden {
+            return;
+        }
+        self.ui_hidden = true;
+        self.destroy_ui();
+        self.headless_next_wake = Instant::now();
+        if !self.awaiting_destroy {
+            trim_process_working_set();
+            logger::info("Fenêtre détruite (mode arrière-plan tray, RAM libérée).");
+        }
+    }
+
+    fn begin_quit(&mut self, events: &ActiveEventLoop) {
+        self.quit_requested = true;
+        if self.window.is_some() {
+            self.destroy_ui();
+            self.destroy_deadline = Some(Instant::now() + Duration::from_millis(300));
+        } else if self.awaiting_destroy {
+            self.destroy_deadline
+                .get_or_insert_with(|| Instant::now() + Duration::from_millis(300));
+        } else {
+            events.exit();
+        }
+    }
+
+    fn reopen_ui(&mut self, events: &ActiveEventLoop) {
+        self.ui_hidden = false;
+        self.destroy_deadline = None;
+        self.runtime = Some(Runtime::new(theme()));
+        self.clipboard = arboard::Clipboard::new().ok();
+        self.core.request_devices(true, false);
+        self.core.request_apps();
+        if let Err(e) = self.open(events) {
+            self.error = Some(e);
+            events.exit();
+        }
     }
 
     fn open(&mut self, events: &ActiveEventLoop) -> Result<(), Box<dyn Error>> {
@@ -307,6 +429,7 @@ impl<'a> Host<'a> {
             .with_inner_size(LogicalSize::new(size[0], size[1]))
             .with_min_inner_size(LogicalSize::new(MIN_W, MIN_H))
             .with_resizable(true)
+            .with_visible(false)
             .with_window_icon(icon);
         if let Some(mon) = events.primary_monitor() {
             let scale = mon.scale_factor() as f32;
@@ -337,16 +460,24 @@ impl<'a> Host<'a> {
             if let RawWindowHandle::Win32(h) = handle.as_raw() {
                 let hwnd = h.hwnd.get() as isize;
                 self.main_hwnd = hwnd;
+                apply_titlebar_theme(hwnd);
                 crate::tray::set_main_window(hwnd);
                 self.core.virtual_cables.set_main_window(hwnd);
+                window.set_visible(true);
                 crate::tray::focus_window(hwnd);
             }
+        } else {
+            window.set_visible(true);
         }
 
         window.request_redraw();
         self.window = Some((window, surface));
         self.exposed = true;
         self.opened_at = Instant::now();
+        if self.core.auto_check_updates && !self.core.update_checked_once {
+            self.core.update_checked_once = true;
+            self.start_update_check(true);
+        }
         Ok(())
     }
 
@@ -593,6 +724,23 @@ impl<'a> Host<'a> {
             .clone()
             .unwrap_or_else(|| "Profils".into());
         let prof_label = ellipsize(&raw_profile, 11.5, Weight::Medium, 44.0).into_owned();
+        let update_chip_label: Option<String> = match &self.update_state {
+            UpdateCheckState::Done(Ok(UpdateStatus::Available(rel))) => {
+                Some(ellipsize(&format!("MAJ {}", rel.tag), 11.5, Weight::Medium, 92.0).into_owned())
+            }
+            UpdateCheckState::Downloading {
+                downloaded, total, ..
+            } => {
+                let pct = if *total > 0 {
+                    ((*downloaded as f64 / *total as f64) * 100.0).round() as u32
+                } else {
+                    0
+                };
+                Some(format!("MAJ {pct} %"))
+            }
+            UpdateCheckState::DownloadError { .. } => Some("MAJ !".to_string()),
+            _ => None,
+        };
         let small = ["Actualiser", "Infos", "Quitter"];
         let mut right_w = 0.0;
         for (_, l) in lat {
@@ -602,10 +750,15 @@ impl<'a> Host<'a> {
             right_w += chip_w(l);
         }
         right_w += small_chip_w(&prof_label);
+        let mut items = 9usize;
+        if let Some(lbl) = &update_chip_label {
+            right_w += small_chip_w(lbl);
+            items += 1;
+        }
         for l in small {
             right_w += small_chip_w(l);
         }
-        right_w += 8.0 * 8.0; // 9 éléments → 8 gouttières
+        right_w += (items - 1) as f32 * 8.0;
 
         let block_w = if show_subtitle { 232.0 } else { 150.0 };
         ui.row_at(area, |ui| {
@@ -666,6 +819,13 @@ impl<'a> Host<'a> {
             if r.clicked {
                 self.core.request_devices(true, false);
                 self.core.request_apps();
+            }
+            if let Some(lbl) = &update_chip_label {
+                let r = small_chip(ui, lbl, true, WARN);
+                ui.tooltip(&r, "Mise à jour disponible — cliquez pour télécharger et installer.");
+                if r.clicked {
+                    self.show_diagnostics = true;
+                }
             }
             let r = small_chip(ui, "Infos", self.show_diagnostics, MUTED);
             ui.tooltip(&r, "Journal de diagnostic, à propos et vérification des mises à jour.");
@@ -1233,6 +1393,16 @@ impl<'a> Host<'a> {
                         tray.set_hotkeys_enabled(self.core.global_hotkeys);
                     }
                 }
+                if toggle_row(
+                    ui,
+                    "Vérifier les mises à jour",
+                    self.core.auto_check_updates,
+                    Some("Vérifie discrètement les nouvelles versions sur GitHub Releases à l'ouverture."),
+                )
+                .is_some()
+                {
+                    self.core.auto_check_updates = !self.core.auto_check_updates;
+                }
             })
         });
     }
@@ -1341,15 +1511,59 @@ impl<'a> Host<'a> {
         self.core.remove_failed(id);
     }
 
-    fn start_update_check(&mut self) {
-        if matches!(self.update_state, UpdateCheckState::Checking) {
+    fn start_update_check(&mut self, silent: bool) {
+        if matches!(
+            self.update_state,
+            UpdateCheckState::Checking
+                | UpdateCheckState::Downloading { .. }
+                | UpdateCheckState::Installing { .. }
+        ) {
             return;
         }
         let (tx, rx) = unbounded();
         self.update_rx = Some(rx);
-        self.update_state = UpdateCheckState::Checking;
+        self.update_silent = silent;
+        if !silent {
+            self.update_state = UpdateCheckState::Checking;
+        }
+        let wake = self.core.wake.clone();
         thread::spawn(move || {
             let _ = tx.send(updater::check_latest_release());
+            wake.wake();
+        });
+    }
+
+    fn start_update_download(&mut self, release: ReleaseUpdate) {
+        let Some(asset) = release.asset.clone() else {
+            updater::open_url(&release.html_url);
+            return;
+        };
+        let total = asset.size;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_t = cancel.clone();
+        let (tx, rx) = unbounded();
+        let wake = self.core.wake.clone();
+        self.download_rx = Some(rx);
+        self.update_state = UpdateCheckState::Downloading {
+            release,
+            downloaded: 0,
+            total,
+            cancel,
+        };
+        thread::spawn(move || {
+            let res = updater::download_update(&asset, &cancel_t, |downloaded, total| {
+                let _ = tx.send(DownloadEvent::Progress { downloaded, total });
+                wake.wake();
+            });
+            match res {
+                Ok(ev) => {
+                    let _ = tx.send(ev);
+                }
+                Err(e) => {
+                    let _ = tx.send(DownloadEvent::Error(e));
+                }
+            }
+            wake.wake();
         });
     }
 
@@ -3210,24 +3424,31 @@ impl<'a> Host<'a> {
         ui.keyed("diag_card", |ui| {
             ui.card(|ui| {
                 let w = ui.available_width();
-                let ver = format!("DFW Audio Router v{}", env!("CARGO_PKG_VERSION"));
+                let install_kind = updater::InstallKind::detect();
+                let ver = format!(
+                    "DFW Audio Router {} · {}",
+                    updater::current_version_display(),
+                    install_kind.label()
+                );
                 let mut check = false;
                 let mut open_releases = false;
+                let mut start_download: Option<ReleaseUpdate> = None;
+                let mut cancel_download = false;
+                let is_busy = matches!(
+                    self.update_state,
+                    UpdateCheckState::Checking
+                        | UpdateCheckState::Downloading { .. }
+                        | UpdateCheckState::Installing { .. }
+                );
                 ui.wrap(|ui| {
-                    let _ = text_fixed(ui, 208.0, &ver, 15.0, Weight::Semibold, TEXT);
-                    if small_chip(ui, "Vérifier les mises à jour", false, ACCENT).clicked {
+                    let _ = text_fixed(ui, 260.0, &ver, 14.5, Weight::Semibold, TEXT);
+                    if !is_busy && small_chip(ui, "Vérifier les mises à jour", false, ACCENT).clicked {
                         check = true;
                     }
                     if small_chip(ui, "Ouvrir GitHub Releases", false, MUTED).clicked {
                         open_releases = true;
                     }
                 });
-                if check {
-                    self.start_update_check();
-                }
-                if open_releases {
-                    updater::open_url(updater::RELEASES_PAGE);
-                }
 
                 match &self.update_state {
                     UpdateCheckState::Idle => {}
@@ -3238,33 +3459,135 @@ impl<'a> Host<'a> {
                         let _ = text_fixed(
                             ui,
                             w,
-                            &format!("À jour (v{current})."),
+                            &format!("À jour ({current})."),
                             11.5,
                             Weight::Regular,
                             OK,
                         );
                     }
-                    UpdateCheckState::Done(Ok(UpdateStatus::Available { latest, url })) => {
-                        let label = format!("Nouvelle version disponible : {latest}");
-                        let cw = small_chip_w("Télécharger");
-                        let mut go = false;
-                        ui.row(|ui| {
+                    UpdateCheckState::Done(Ok(UpdateStatus::Available(rel))) => {
+                        let asset_line = match &rel.asset {
+                            Some(a) => {
+                                let mode = if a.is_installer {
+                                    "installeur silencieux"
+                                } else {
+                                    "binaire portable"
+                                };
+                                if a.size > 0 {
+                                    format!("Paquet : {} ({} · {mode})", a.name, fmt_mb(a.size))
+                                } else {
+                                    format!("Paquet : {} ({mode})", a.name)
+                                }
+                            }
+                            None => "Aucun exécutable Windows joint à cette release.".to_string(),
+                        };
+                        let notes_h = if rel.notes.is_empty() { 0.0 } else { 104.0 };
+                        let bh = 112.0 + if rel.notes.is_empty() { 0.0 } else { notes_h + 10.0 };
+                        panel_block(ui, bh, alpha(WARN, 18), alpha(WARN, 130), 10.0, 12.0, |ui| {
+                            let iw = ui.available_width();
                             let _ = text_fixed(
                                 ui,
-                                (w - cw - 8.0).max(80.0),
-                                &label,
-                                11.5,
-                                Weight::Medium,
-                                WARN,
+                                iw,
+                                &format!("Nouvelle version disponible : {}", rel.title),
+                                13.0,
+                                Weight::Semibold,
+                                lighten(WARN, 0.2),
                             );
-                            push_right(ui, cw);
-                            if small_chip(ui, "Télécharger", true, WARN).clicked {
-                                go = true;
+                            let _ = text_fixed(ui, iw, &asset_line, 11.0, Weight::Regular, MUTED);
+                            if !rel.notes.is_empty() {
+                                ui.scroll(notes_h, false, |ui| {
+                                    text(ui, &rel.notes, 10.5, Weight::Regular, MUTED);
+                                });
                             }
+                            ui.row(|ui| {
+                                let btn_lbl = if rel.asset.is_some() {
+                                    "Télécharger et installer"
+                                } else {
+                                    "Ouvrir la release"
+                                };
+                                if chip(ui, btn_lbl, true, WARN).clicked {
+                                    start_download = Some(rel.clone());
+                                }
+                                if small_chip(ui, "Voir sur GitHub", false, MUTED).clicked {
+                                    updater::open_url(&rel.html_url);
+                                }
+                            });
                         });
-                        if go {
-                            updater::open_url(url);
-                        }
+                    }
+                    UpdateCheckState::Downloading {
+                        release,
+                        downloaded,
+                        total,
+                        ..
+                    } => {
+                        let frac = if *total > 0 {
+                            (*downloaded as f32 / *total as f32).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let pct = (frac * 100.0).round() as u32;
+                        let prog_txt = if *total > 0 {
+                            format!("{} / {} ({pct} %)", fmt_mb(*downloaded), fmt_mb(*total))
+                        } else {
+                            format!("{} téléchargés…", fmt_mb(*downloaded))
+                        };
+                        panel_block(ui, 104.0, alpha(ACCENT, 16), alpha(ACCENT, 120), 10.0, 12.0, |ui| {
+                            let iw = ui.available_width();
+                            let cw = small_chip_w("Annuler");
+                            ui.row(|ui| {
+                                let _ = text_fixed(
+                                    ui,
+                                    (iw - cw - 8.0).max(80.0),
+                                    &format!("Téléchargement de {}…", release.tag),
+                                    12.5,
+                                    Weight::Semibold,
+                                    TEXT,
+                                );
+                                push_right(ui, cw);
+                                if small_chip(ui, "Annuler", false, DANGER).clicked {
+                                    cancel_download = true;
+                                }
+                            });
+                            let bar = ui.allocate(vec2(iw, 10.0));
+                            ui.fill(bar, 5.0, CARD_HI);
+                            if frac > 0.005 {
+                                ui.fill(
+                                    Rect::new(bar.x, bar.y, (bar.w * frac).max(8.0), bar.h),
+                                    5.0,
+                                    ACCENT,
+                                );
+                            }
+                            let _ = text_fixed(ui, iw, &prog_txt, 11.0, Weight::Regular, MUTED);
+                        });
+                    }
+                    UpdateCheckState::Installing { latest } => {
+                        let _ = text_fixed(
+                            ui,
+                            w,
+                            &format!("Installation de {latest} et redémarrage en cours…"),
+                            12.0,
+                            Weight::Semibold,
+                            OK,
+                        );
+                    }
+                    UpdateCheckState::DownloadError { release, message } => {
+                        panel_block(ui, 92.0, alpha(DANGER, 18), alpha(DANGER, 130), 10.0, 12.0, |ui| {
+                            text(
+                                ui,
+                                &format!("Échec de la mise à jour ({}) : {message}", release.tag),
+                                11.0,
+                                Weight::Regular,
+                                lighten(DANGER, 0.2),
+                            );
+                            ui.row(|ui| {
+                                if small_chip(ui, "Réessayer", true, WARN).clicked {
+                                    start_download = Some(release.clone());
+                                }
+                                if small_chip(ui, "Ouvrir GitHub Releases", false, MUTED).clicked {
+                                    updater::open_url(&release.html_url);
+                                }
+                            });
+                        });
                     }
                     UpdateCheckState::Done(Err(e)) => {
                         let _ = text_fixed(
@@ -3276,6 +3599,27 @@ impl<'a> Host<'a> {
                             DANGER,
                         );
                     }
+                }
+
+                if check {
+                    self.start_update_check(false);
+                }
+                if open_releases {
+                    updater::open_url(updater::RELEASES_PAGE);
+                }
+                if cancel_download {
+                    if let UpdateCheckState::Downloading {
+                        release, cancel, ..
+                    } = &self.update_state
+                    {
+                        cancel.store(true, Ordering::Relaxed);
+                        let rel = release.clone();
+                        self.download_rx = None;
+                        self.update_state = UpdateCheckState::Done(Ok(UpdateStatus::Available(rel)));
+                    }
+                }
+                if let Some(rel) = start_download {
+                    self.start_update_download(rel);
                 }
 
                 if let Some(p) = logger::path() {
@@ -3317,10 +3661,7 @@ impl<'a> Host<'a> {
 impl<'a> Host<'a> {
     fn tick(&mut self, events: &ActiveEventLoop) {
         if self.quit_requested {
-            events.exit();
-            return;
-        }
-        if self.hide_requested {
+            self.begin_quit(events);
             return;
         }
 
@@ -3334,43 +3675,145 @@ impl<'a> Host<'a> {
         for action in actions {
             match action {
                 TrayAction::Show => {
-                    crate::tray::focus_window(self.main_hwnd);
-                    if let Some((window, _)) = &self.window {
-                        window.set_minimized(false);
-                        window.focus_window();
-                        window.request_redraw();
+                    if self.ui_hidden || self.window.is_none() {
+                        self.reopen_ui(events);
+                        if self.error.is_some() {
+                            return;
+                        }
+                    } else {
+                        crate::tray::focus_window(self.main_hwnd);
+                        if let Some((window, _)) = &self.window {
+                            window.set_minimized(false);
+                            window.focus_window();
+                            window.request_redraw();
+                        }
                     }
                 }
                 TrayAction::ToggleMasterMute => {
                     self.core.master.toggle_mute();
                 }
                 TrayAction::ToggleIsolation => {
-                    self.core.toggle_isolation(false);
+                    self.core.toggle_isolation(self.ui_hidden);
                 }
                 TrayAction::SuspendSwitch => {
-                    self.core.suspend_active_switch(false);
+                    self.core.suspend_active_switch(self.ui_hidden);
                 }
                 TrayAction::SelectProfile(name) => {
-                    self.core.apply_profile_by_name(&name, false);
+                    self.core.apply_profile_by_name(&name, self.ui_hidden);
                     self.smooth_peaks.clear();
                     self.alias_edits.clear();
                 }
                 TrayAction::Quit => {
-                    self.quit_requested = true;
+                    self.begin_quit(events);
+                    return;
                 }
             }
-        }
-        if self.quit_requested {
-            events.exit();
-            return;
         }
 
         // Résultat de la vérification de mise à jour.
         if let Some(rx) = &self.update_rx {
             if let Ok(res) = rx.try_recv() {
-                self.update_state = UpdateCheckState::Done(res);
+                let silent = self.update_silent;
                 self.update_rx = None;
+                self.update_silent = false;
+                match res {
+                    Ok(UpdateStatus::Available(rel)) => {
+                        if silent {
+                            self.core.set_info(format!(
+                                "Mise à jour {} disponible (bouton Infos).",
+                                rel.tag
+                            ));
+                        }
+                        self.update_state = UpdateCheckState::Done(Ok(UpdateStatus::Available(rel)));
+                    }
+                    other => {
+                        if !silent {
+                            self.update_state = UpdateCheckState::Done(other);
+                        } else {
+                            self.update_state = UpdateCheckState::Idle;
+                        }
+                    }
+                }
             }
+        }
+
+        // Progression et installation de la mise à jour in-app.
+        let mut dl_events = Vec::new();
+        if let Some(rx) = &self.download_rx {
+            while let Ok(ev) = rx.try_recv() {
+                dl_events.push(ev);
+            }
+        }
+        for ev in dl_events {
+            match ev {
+                DownloadEvent::Progress { downloaded, total } => {
+                    if let UpdateCheckState::Downloading {
+                        downloaded: d,
+                        total: t,
+                        ..
+                    } = &mut self.update_state
+                    {
+                        *d = downloaded;
+                        *t = total;
+                    }
+                }
+                DownloadEvent::Ready(path) => {
+                    self.download_rx = None;
+                    let rel_opt = match &self.update_state {
+                        UpdateCheckState::Downloading { release, .. } => Some(release.clone()),
+                        _ => None,
+                    };
+                    if let Some(rel) = rel_opt {
+                        let is_installer = rel.asset.as_ref().is_some_and(|a| a.is_installer);
+                        match updater::launch_update_and_prepare_restart(&path, is_installer) {
+                            Ok(()) => {
+                                logger::info(format!(
+                                    "Mise à jour {} prête ({}), redémarrage…",
+                                    rel.tag,
+                                    path.display()
+                                ));
+                                self.update_state = UpdateCheckState::Installing {
+                                    latest: rel.tag.clone(),
+                                };
+                                self.begin_quit(events);
+                                return;
+                            }
+                            Err(e) => {
+                                self.core.set_error(format!("Mise à jour : {e}"));
+                                self.update_state = UpdateCheckState::DownloadError {
+                                    release: rel,
+                                    message: e,
+                                };
+                            }
+                        }
+                    }
+                }
+                DownloadEvent::Cancelled => {
+                    self.download_rx = None;
+                    if let UpdateCheckState::Downloading { release, .. } = &self.update_state {
+                        let rel = release.clone();
+                        self.update_state =
+                            UpdateCheckState::Done(Ok(UpdateStatus::Available(rel)));
+                    }
+                }
+                DownloadEvent::Error(e) => {
+                    self.download_rx = None;
+                    if let UpdateCheckState::Downloading { release, .. } = &self.update_state {
+                        let rel = release.clone();
+                        self.core.set_error(format!("Mise à jour : {e}"));
+                        self.update_state = UpdateCheckState::DownloadError {
+                            release: rel,
+                            message: e,
+                        };
+                    }
+                }
+            }
+        }
+
+        if self.ui_hidden {
+            let wait = self.core.step_headless_background();
+            self.headless_next_wake = Instant::now() + wait;
+            return;
         }
 
         if let Some((window, _)) = self.window.as_ref() {
@@ -3412,15 +3855,43 @@ impl<'a> Host<'a> {
                 .as_ref()
                 .and_then(|(window, _)| window.is_minimized());
             if minimized == Some(true) {
-                self.hide_to_tray(events);
+                self.hide_to_tray();
             }
         }
     }
 
     fn about_to_wait_impl(&mut self, events: &ActiveEventLoop) {
-        if self.quit_requested || self.hide_requested {
-            events.exit();
+        if self.quit_requested {
+            if self.window.is_some() {
+                self.begin_quit(events);
+                return;
+            }
+            if !self.awaiting_destroy {
+                events.exit();
+                return;
+            }
+            if let Some(deadline) = self.destroy_deadline {
+                if Instant::now() >= deadline {
+                    events.exit();
+                    return;
+                }
+                events.set_control_flow(ControlFlow::WaitUntil(deadline));
+            }
             return;
+        }
+        if self.ui_hidden {
+            let now = Instant::now();
+            if now >= self.headless_next_wake {
+                self.tick(events);
+                self.last_tick = Instant::now();
+            }
+            if self.quit_requested {
+                return;
+            }
+            if self.ui_hidden {
+                events.set_control_flow(ControlFlow::WaitUntil(self.headless_next_wake));
+                return;
+            }
         }
         let interval = Duration::from_millis(40);
         let now = Instant::now();
@@ -3428,8 +3899,7 @@ impl<'a> Host<'a> {
             self.tick(events);
             self.last_tick = Instant::now();
         }
-        if self.quit_requested || self.hide_requested {
-            events.exit();
+        if self.quit_requested || self.ui_hidden {
             return;
         }
         let next_tick = self.last_tick + interval;
@@ -3452,11 +3922,11 @@ impl<'a> Host<'a> {
 
 impl ApplicationHandler<UserEvent> for Host<'_> {
     fn resumed(&mut self, events: &ActiveEventLoop) {
-        if self.hide_requested || self.quit_requested {
-            events.exit();
+        if self.quit_requested {
+            self.begin_quit(events);
             return;
         }
-        if self.window.is_none() {
+        if !self.ui_hidden && self.window.is_none() {
             if let Err(e) = self.open(events) {
                 self.error = Some(e);
                 events.exit();
@@ -3467,15 +3937,32 @@ impl ApplicationHandler<UserEvent> for Host<'_> {
     }
 
     fn window_event(&mut self, events: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        if matches!(event, WindowEvent::Destroyed) {
+            self.awaiting_destroy = false;
+            self.destroy_deadline = None;
+            if self.window.is_none() {
+                trim_process_working_set();
+                if self.ui_hidden && !self.quit_requested {
+                    logger::info("Fenêtre détruite (mode arrière-plan tray, RAM libérée).");
+                }
+            }
+            if self.quit_requested {
+                events.exit();
+            }
+            return;
+        }
+        if self.ui_hidden || self.window.is_none() || self.quit_requested {
+            return;
+        }
         let scale = self
             .window
             .as_ref()
             .map_or(1.0, |(w, _)| w.scale_factor() as f32);
         match event {
             WindowEvent::CloseRequested => {
-                // Le bouton fermer détruit l'UI et laisse le moteur audio tourner
-                // en tâche de fond dans le tray (RAM minimale).
-                self.hide_to_tray(events);
+                // Détruit l'UI en restant dans l'EventLoop pour que winit dépile
+                // DESTROY_MSG_ID -> DestroyWindow sans jamais figer la fenêtre.
+                self.hide_to_tray();
             }
             WindowEvent::RedrawRequested => {
                 if let Err(e) = self.redraw() {
@@ -3555,10 +4042,11 @@ impl ApplicationHandler<UserEvent> for Host<'_> {
     }
 }
 
-/// Lance l'interface graphique. Lorsque la fenêtre est fermée ou réduite dans
-/// la zone de notification, elle est entièrement détruite (fenêtre Win32,
-/// surface `softbuffer`, canvas `peak-rust`) afin de libérer la RAM, tandis
-/// que le moteur audio et les câbles virtuels continuent sans coupure.
+/// Lance l'interface graphique. Au démarrage `--minimized`, le moteur tourne
+/// dans `run_headless_loop` sans charger `winit`. Une fois la fenêtre ouverte,
+/// un unique `EventLoop` reste actif : fermer ou réduire la fenêtre détruit
+/// entièrement l'UI (fenêtre Win32, surface `softbuffer`, canvas `peak-rust`)
+/// et attend `WindowEvent::Destroyed` sans jamais figer la boucle Win32.
 pub fn run(start_minimized: bool) -> Result<(), Box<dyn Error>> {
     let saved = match Settings::load() {
         Ok(s) => s,
@@ -3568,42 +4056,30 @@ pub fn run(start_minimized: bool) -> Result<(), Box<dyn Error>> {
         }
     };
     let mut core = AppCore::new(saved, WakeSignal::new(), 0, start_minimized);
-    let mut event_loop: Option<EventLoop<UserEvent>> = None;
-    let mut show_ui = !start_minimized;
 
-    loop {
-        if !show_ui {
-            if matches!(run_headless_loop(&mut core), HeadlessExit::Quit) {
-                core.shutdown();
-                return Ok(());
-            }
-        }
-
-        let el = match &mut event_loop {
-            Some(el) => el,
-            None => {
-                let created = EventLoop::<UserEvent>::with_user_event().build()?;
-                event_loop.insert(created)
-            }
-        };
-        let proxy = el.create_proxy();
-        let (hide_requested, quit_requested, err) = {
-            let mut host = Host::from_core(&mut core, proxy);
-            el.run_app_on_demand(&mut host)?;
-            (host.hide_requested, host.quit_requested, host.error.take())
-        };
-        // `host` est détruit ici : toute la mémoire UI est libérée avant le trim.
-        trim_process_working_set();
-
-        if let Some(e) = err {
+    if start_minimized {
+        if matches!(run_headless_loop(&mut core), HeadlessExit::Quit) {
             core.shutdown();
-            return Err(e);
+            return Ok(());
         }
-        if hide_requested && !quit_requested {
-            show_ui = false;
-            continue;
+    }
+
+    let el = EventLoop::<UserEvent>::with_user_event().build()?;
+    let proxy = el.create_proxy();
+    let err = {
+        let mut host = Host::from_core(&mut core, proxy);
+        let run_res = el.run_app(&mut host);
+        let host_err = host.error.take();
+        drop(host);
+        match (run_res, host_err) {
+            (_, Some(e)) => Some(e),
+            (Err(e), None) => Some(Box::new(e) as Box<dyn Error>),
+            (Ok(()), None) => None,
         }
-        core.shutdown();
-        return Ok(());
+    };
+    core.shutdown();
+    match err {
+        Some(e) => Err(e),
+        None => Ok(()),
     }
 }
