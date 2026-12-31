@@ -199,6 +199,41 @@ pub fn enumerate_audio_apps() -> Vec<AudioAppInfo> {
     out
 }
 
+/// Table PID → PID parent des processus en cours. Sert à détecter les arbres
+/// de processus qui se chevauchent (un lanceur et son moteur audio, par ex.).
+pub fn process_parent_map() -> HashMap<u32, u32> {
+    process_table()
+        .into_iter()
+        .map(|(pid, info)| (pid, info.parent_pid))
+        .collect()
+}
+
+/// `true` si `ancestor` est un ancêtre strict de `pid` (ou s'ils sont égaux).
+pub fn is_ancestor_or_self(
+    ancestor: u32,
+    pid: u32,
+    parents: &HashMap<u32, u32>,
+) -> bool {
+    let mut cur = pid;
+    let mut visited = HashSet::new();
+    for _ in 0..64 {
+        if cur == ancestor {
+            return true;
+        }
+        if !visited.insert(cur) {
+            break;
+        }
+        let Some(&parent) = parents.get(&cur) else {
+            break;
+        };
+        if parent == 0 || parent == cur {
+            break;
+        }
+        cur = parent;
+    }
+    false
+}
+
 /// Retourne tous les root PIDs en cours d'exécution correspondant à `exe_name`
 /// (même si l'appli n'a pas encore émis d'audio, ex. vient juste de démarrer).
 pub fn find_root_pids_for_exe(exe_name: &str) -> Vec<u32> {

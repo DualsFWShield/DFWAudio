@@ -9,7 +9,10 @@ use crate::audio::capture::{
 use crate::audio::output::{
     output_thread_main, LatencyMode, OutputControl, SourceTap, StreamMode, TapList,
 };
-use crate::audio::sessions::{enumerate_audio_apps, find_root_pids_for_exe, AudioAppInfo};
+use crate::audio::sessions::{
+    enumerate_audio_apps, find_root_pids_for_exe, is_ancestor_or_self, process_parent_map,
+    AudioAppInfo,
+};
 use crate::hub::Hub;
 use crate::logger;
 use crossbeam_channel::{unbounded, Receiver, Sender};
@@ -618,6 +621,23 @@ impl Engine {
         let latency = self.latency;
         let event_tx = self.event_tx.clone();
         let wake = self.wake.clone();
+        // PIDs racines des applis déjà routées individuellement : tout arbre
+        // de processus qui les contient (lanceur parent ou enfant) doit être
+        // retiré de la capture « Autres applications » pour éviter tout doublon.
+        let mut excluded_root_pids: HashSet<u32> = HashSet::new();
+        for exe in &excluded_exes {
+            for app in &apps {
+                if app.exe_name.eq_ignore_ascii_case(exe) {
+                    excluded_root_pids.extend(app.root_pids.iter().copied());
+                }
+            }
+            excluded_root_pids.extend(find_root_pids_for_exe(exe));
+        }
+        let parents = if excluded_exes.is_empty() {
+            HashMap::new()
+        } else {
+            process_parent_map()
+        };
 
         for r in &mut self.routes {
             // Nettoie d'abord les workers terminés.
@@ -666,22 +686,18 @@ impl Engine {
                             }
                         }
                     } else {
-                        // Mode sélectif : 1 worker par root PID des *autres* applis actives.
-                        let mut want: HashMap<String, (u32, String)> = HashMap::new();
-                        for app in &apps {
-                            if excluded_exes.contains(&app.exe_name.to_lowercase()) {
-                                continue;
-                            }
-                            if !app.active {
-                                continue;
-                            }
-                            for &pid in &app.root_pids {
-                                want.insert(
-                                    format!("system:pid:{pid}"),
-                                    (pid, app.display_name.clone()),
-                                );
-                            }
-                        }
+                        // Mode sélectif : 1 worker par arbre de processus des
+                        // *autres* applis actives. Un arbre qui chevauche une
+                        // appli déjà routée (parent lanceur ou enfant) est
+                        // entièrement ignoré, et deux applis d'une même famille
+                        // (ex. spotifast.exe → soloist.exe) ne sont capturées
+                        // qu'une seule fois via leur racine commune.
+                        let want = select_other_app_roots(
+                            &apps,
+                            &excluded_exes,
+                            &excluded_root_pids,
+                            &parents,
+                        );
                         r.workers.retain(|k, w| {
                             if want.contains_key(k) {
                                 true
@@ -830,6 +846,45 @@ impl Drop for Engine {
     }
 }
 
+/// Sélectionne les PID racines à capturer pour la route « Autres applications ».
+/// Ignore les arbres qui chevauchent une application déjà routée individuellement
+/// et ne garde qu'un seul worker par famille de processus (racine la plus haute).
+fn select_other_app_roots(
+    apps: &[AudioAppInfo],
+    excluded_exes: &HashSet<String>,
+    excluded_root_pids: &HashSet<u32>,
+    parents: &HashMap<u32, u32>,
+) -> HashMap<String, (u32, String)> {
+    let mut candidates: HashMap<u32, String> = HashMap::new();
+    for app in apps {
+        if excluded_exes.contains(&app.exe_name.to_lowercase()) || !app.active {
+            continue;
+        }
+        for &pid in &app.root_pids {
+            let overlaps_excluded = excluded_root_pids.iter().any(|&ex| {
+                is_ancestor_or_self(ex, pid, parents) || is_ancestor_or_self(pid, ex, parents)
+            });
+            if overlaps_excluded {
+                continue;
+            }
+            candidates
+                .entry(pid)
+                .or_insert_with(|| app.display_name.clone());
+        }
+    }
+    let mut want: HashMap<String, (u32, String)> = HashMap::new();
+    for (&pid, label) in &candidates {
+        let covered_by_ancestor = candidates
+            .keys()
+            .any(|&other| other != pid && is_ancestor_or_self(other, pid, parents));
+        if covered_by_ancestor {
+            continue;
+        }
+        want.insert(format!("system:pid:{pid}"), (pid, label.clone()));
+    }
+    want
+}
+
 fn spawn_system_worker(
     tap_id: String,
     route_id: String,
@@ -969,4 +1024,74 @@ fn spawn_endpoint_worker(
         info,
         join: Some(join),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app(exe: &str, root: u32, active: bool) -> AudioAppInfo {
+        AudioAppInfo {
+            exe_name: exe.to_string(),
+            display_name: exe.trim_end_matches(".exe").to_string(),
+            root_pids: vec![root],
+            active,
+            peak: 0.0,
+        }
+    }
+
+    fn tree(parents: &[(u32, u32)]) -> HashMap<u32, u32> {
+        parents.iter().copied().collect()
+    }
+
+    #[test]
+    fn routed_child_excludes_parent_launcher_from_other_apps() {
+        // spotifast.exe (31712) lance soloist.exe (25788) : le routage de
+        // Soloist ne doit pas laisser le worker « Autres applications » sur
+        // le lanceur parent, dont l'arbre inclut Soloist.
+        let apps = vec![
+            app("spotifast.exe", 31712, true),
+            app("soloist.exe", 25788, true),
+            app("brave.exe", 4242, true),
+        ];
+        let parents = tree(&[(25788, 31712), (31712, 9080), (4242, 9080)]);
+        let excluded_exes: HashSet<String> = ["soloist.exe".to_string()].into_iter().collect();
+        let excluded_pids: HashSet<u32> = [25788].into_iter().collect();
+        let want = select_other_app_roots(&apps, &excluded_exes, &excluded_pids, &parents);
+        assert!(!want.contains_key("system:pid:31712"));
+        assert!(!want.contains_key("system:pid:25788"));
+        assert!(want.contains_key("system:pid:4242"));
+    }
+
+    #[test]
+    fn routed_parent_excludes_child_from_other_apps() {
+        let apps = vec![
+            app("spotifast.exe", 31712, true),
+            app("soloist.exe", 25788, true),
+        ];
+        let parents = tree(&[(25788, 31712), (31712, 9080)]);
+        let excluded_exes: HashSet<String> = ["spotifast.exe".to_string()].into_iter().collect();
+        let excluded_pids: HashSet<u32> = [31712].into_iter().collect();
+        let want = select_other_app_roots(&apps, &excluded_exes, &excluded_pids, &parents);
+        assert!(want.is_empty());
+    }
+
+    #[test]
+    fn app_family_is_captured_once_via_its_top_process() {
+        let apps = vec![
+            app("spotifast.exe", 31712, true),
+            app("soloist.exe", 25788, true),
+            app("other.exe", 5000, true),
+        ];
+        let parents = tree(&[(25788, 31712), (31712, 9080), (5000, 9080)]);
+        let want = select_other_app_roots(
+            &apps,
+            &HashSet::new(),
+            &HashSet::new(),
+            &parents,
+        );
+        assert!(want.contains_key("system:pid:31712"));
+        assert!(!want.contains_key("system:pid:25788"));
+        assert!(want.contains_key("system:pid:5000"));
+    }
 }
