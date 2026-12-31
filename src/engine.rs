@@ -34,6 +34,9 @@ pub struct RouteSpec {
     pub route_to_all: bool,
     /// Utilisé uniquement lorsque `route_to_all == false`.
     pub outputs: Vec<String>,
+    /// Sorties toujours exclues de cette route, même en mode `route_to_all`.
+    /// Sert à garder un câble virtuel dédié exclusif à son application.
+    pub exclude_outputs: Vec<String>,
     pub gain_db: f32,
     pub mute: bool,
 }
@@ -46,13 +49,16 @@ impl RouteSpec {
             enabled: true,
             route_to_all: true,
             outputs: Vec::new(),
+            exclude_outputs: Vec::new(),
             gain_db: 0.0,
             mute: false,
         }
     }
 
     pub fn routes_to(&self, output_id: &str) -> bool {
-        self.enabled && (self.route_to_all || self.outputs.iter().any(|o| o == output_id))
+        self.enabled
+            && !self.exclude_outputs.iter().any(|o| o == output_id)
+            && (self.route_to_all || self.outputs.iter().any(|o| o == output_id))
     }
 
     pub fn label(&self, app_active_overrides: bool) -> String {

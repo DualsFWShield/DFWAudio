@@ -5,7 +5,7 @@
 
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
-use super::broker::{forget_cable_devices, request_cable_sync, resync_cables, start_cable_broker, stop_cable_broker};
+use super::broker::{forget_cable_devices, resync_cables, start_cable_broker, stop_cable_broker};
 use crate::AppServer;
 use crate::config::{Cable, default_listen, new_cable, save_cables};
 use crate::logging::Logger;
@@ -150,7 +150,10 @@ fn apply_cables(updated: Vec<Cable>, removed: Option<Cable>) -> Result<(), Strin
     if let Some(removed) = removed {
         forget_cable_devices(&removed);
     }
-    request_cable_sync();
+    // Un câble supprimé puis recréé peut réutiliser le même ID USB : une
+    // synchronisation complète détache l'ancien port avant de rattacher le
+    // nouveau, sinon Windows garde une attache fantôme sans endpoint audio.
+    resync_cables();
     saved.map_err(|err| format!("The cables were changed, but config could not be saved:\n{err}"))
 }
 

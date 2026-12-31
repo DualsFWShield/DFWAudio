@@ -208,6 +208,8 @@ pub struct RouteSettings {
     pub enabled: bool,
     pub route_to_all: bool,
     pub outputs: Vec<String>,
+    /// Sorties toujours exclues de cette route, même en mode `route_to_all`.
+    pub exclude_outputs: Vec<String>,
     pub gain_db: f32,
     pub mute: bool,
 }
@@ -220,6 +222,7 @@ impl Default for RouteSettings {
             enabled: true,
             route_to_all: true,
             outputs: Vec::new(),
+            exclude_outputs: Vec::new(),
             gain_db: 0.0,
             mute: false,
         }
@@ -234,6 +237,7 @@ impl RouteSettings {
             enabled: s.enabled,
             route_to_all: s.route_to_all,
             outputs: s.outputs.clone(),
+            exclude_outputs: s.exclude_outputs.clone(),
             gain_db: s.gain_db,
             mute: s.mute,
         }
@@ -246,6 +250,7 @@ impl RouteSettings {
             enabled: self.enabled,
             route_to_all: self.route_to_all,
             outputs: self.outputs.clone(),
+            exclude_outputs: self.exclude_outputs.clone(),
             gain_db: finite_or(self.gain_db, 0.0).clamp(-24.0, 24.0),
             mute: self.mute,
         }
@@ -255,7 +260,33 @@ impl RouteSettings {
         if self.id.trim().is_empty() {
             self.id = self.target.route_id();
         }
+        self.exclude_outputs.retain(|o| !o.trim().is_empty());
+        self.exclude_outputs.dedup();
         self.gain_db = finite_or(self.gain_db, 0.0).clamp(-24.0, 24.0);
+    }
+}
+
+/// Réglage persistant d'une application routée vers son câble virtuel dédié.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DedicatedRouteSettings {
+    pub exe_name: String,
+    pub display_name: String,
+    pub cable_name: String,
+    pub serial: Option<String>,
+    /// Route de l'application avant le routage dédié, restaurée à l'arrêt.
+    pub previous_route: Option<RouteSettings>,
+}
+
+impl Default for DedicatedRouteSettings {
+    fn default() -> Self {
+        Self {
+            exe_name: String::new(),
+            display_name: String::new(),
+            cable_name: String::new(),
+            serial: None,
+            previous_route: None,
+        }
     }
 }
 
@@ -392,6 +423,8 @@ pub struct Settings {
     /// temps de l'isolation pour pouvoir la restaurer même après un arrêt
     /// brutal (coupure de courant, fin de tâche forcée).
     pub isolation_previous_default: Option<String>,
+    /// Applications routées vers un câble virtuel dédié (exclusif).
+    pub dedicated_routes: Vec<DedicatedRouteSettings>,
 }
 
 impl Default for Settings {
@@ -420,6 +453,7 @@ impl Default for Settings {
             window_size: None,
             window_pos: None,
             isolation_previous_default: None,
+            dedicated_routes: Vec::new(),
         }
     }
 }
@@ -439,6 +473,7 @@ impl Settings {
                     enabled: self.capture_running.unwrap_or(true),
                     route_to_all: true,
                     outputs: Vec::new(),
+                    exclude_outputs: Vec::new(),
                     gain_db: finite_or(self.live_gain_db.unwrap_or(0.0), 0.0).clamp(-24.0, 24.0),
                     mute: false,
                 });
@@ -453,6 +488,20 @@ impl Settings {
         for r in &mut self.routes {
             r.sanitize();
         }
+        self.dedicated_routes.retain(|d| {
+            !d.exe_name.trim().is_empty() && !d.cable_name.trim().is_empty()
+        });
+        for d in &mut self.dedicated_routes {
+            d.exe_name = d.exe_name.trim().to_lowercase();
+            d.display_name = d.display_name.trim().to_string();
+            d.cable_name = d.cable_name.trim().to_string();
+            if let Some(prev) = &mut d.previous_route {
+                prev.sanitize();
+            }
+        }
+        let mut seen_exes = std::collections::HashSet::new();
+        self.dedicated_routes
+            .retain(|d| seen_exes.insert(d.exe_name.clone()));
         for p in &mut self.profiles {
             for o in &mut p.outputs {
                 o.settings.sanitize();
@@ -637,6 +686,7 @@ mod tests {
                 enabled: true,
                 route_to_all: false,
                 outputs: vec!["d1".into()],
+                exclude_outputs: Vec::new(),
                 gain_db: 1.5,
                 mute: false,
             }],
@@ -740,6 +790,7 @@ mod tests {
             enabled: true,
             route_to_all: false,
             outputs: vec!["out-1".into()],
+            exclude_outputs: Vec::new(),
             gain_db: -2.0,
             mute: false,
         };
@@ -787,5 +838,35 @@ mod tests {
             .expect("Some");
         assert_eq!(loaded, s);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn route_exclusion_and_dedicated_route_round_trip() {
+        let route = RouteSettings {
+            id: "system".into(),
+            target: CaptureTarget::System,
+            enabled: true,
+            route_to_all: true,
+            outputs: Vec::new(),
+            exclude_outputs: vec!["cable-dedie".into()],
+            gain_db: 0.0,
+            mute: false,
+        };
+        let spec = route.to_spec();
+        assert!(!spec.routes_to("cable-dedie"));
+        assert!(spec.routes_to("sortie-principale"));
+
+        let mut s = Settings::default();
+        s.routes = vec![route];
+        s.dedicated_routes = vec![DedicatedRouteSettings {
+            exe_name: "spotify.exe".into(),
+            display_name: "Spotify".into(),
+            cable_name: "Spotify".into(),
+            serial: Some("ABCD1234".into()),
+            previous_route: None,
+        }];
+        let back = Settings::from_json(&s.to_json()).unwrap();
+        assert_eq!(back.dedicated_routes, s.dedicated_routes);
+        assert_eq!(back.routes[0].exclude_outputs, vec!["cable-dedie"]);
     }
 }

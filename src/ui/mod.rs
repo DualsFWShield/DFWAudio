@@ -868,6 +868,14 @@ impl<'a> Host<'a> {
                 let r = chip(ui, label, active, VIOLET);
                 ui.tooltip(&r, mode.description());
                 if r.clicked && !active {
+                    if mode == StreamMode::Exclusive {
+                        if let Some(name) = self.core.default_output_active_name() {
+                            self.core.set_error(format!(
+                                "Mode exclusif impossible : « {name} » est la sortie par défaut Windows et cela bloquerait toutes les autres applications. Retirez-la des sorties actives ou utilisez le mode partagé."
+                            ));
+                            continue;
+                        }
+                    }
                     if let Err(e) = self.core.engine.set_stream_mode(mode) {
                         self.core.set_error(format!("Mode de flux : {e}"));
                     }
@@ -2068,6 +2076,30 @@ impl<'a> Host<'a> {
                     });
                     let _ = text_fixed(ui, w, &status.detail, 10.5, Weight::Regular, DIM);
 
+                    if let CaptureTarget::App {
+                        exe_name,
+                        display_name,
+                    } = &route.target
+                    {
+                        let dedicated =
+                            self.core.is_dedicated_route_active(exe_name);
+                        let lbl = if dedicated {
+                            "Routage vers un câble virtuel exclusif en cours"
+                        } else {
+                            "Router vers un câble virtuel dédié"
+                        };
+                        ui.row(|ui| {
+                            if small_chip(ui, lbl, dedicated, if dedicated { WARN } else { OK })
+                                .clicked
+                            {
+                                self.core.toggle_dedicated_app_route(
+                                    exe_name.clone(),
+                                    display_name.clone(),
+                                );
+                            }
+                        });
+                    }
+
                     ui.wrap(|ui| {
                         let _ = text_fixed(ui, 46.0, "Vers :", 11.0, Weight::Regular, MUTED);
                         if out_ids.is_empty() {
@@ -2162,6 +2194,8 @@ impl<'a> Host<'a> {
                         let exe_w = (budget - disp_w - 8.0)
                             .min(measure(&exe_str, 10.5, Weight::Regular))
                             .max(30.0);
+                        let dedicated =
+                            self.core.is_dedicated_route_active(&app.exe_name);
                         ui.keyed(("app_row", app.exe_name.as_str()), |ui| {
                             ui.row(|ui| {
                                 dot(ui, 8.0, if app.active { OK } else { DIM });
@@ -2196,6 +2230,26 @@ impl<'a> Host<'a> {
                                 .clicked
                                 {
                                     self.core.add_app_route(
+                                        app.exe_name.clone(),
+                                        app.display_name.clone(),
+                                    );
+                                }
+                            });
+                            ui.row(|ui| {
+                                let lbl = if dedicated {
+                                    "Routage vers un câble virtuel exclusif en cours"
+                                } else {
+                                    "Router vers un câble virtuel dédié"
+                                };
+                                if small_chip(
+                                    ui,
+                                    lbl,
+                                    dedicated,
+                                    if dedicated { WARN } else { OK },
+                                )
+                                .clicked
+                                {
+                                    self.core.toggle_dedicated_app_route(
                                         app.exe_name.clone(),
                                         app.display_name.clone(),
                                     );
@@ -2572,6 +2626,9 @@ impl<'a> Host<'a> {
                 }
                 if let Some((tone, txt)) = &snap.sync_status {
                     text(ui, txt, 10.5, Weight::Regular, tone_color(*tone));
+                }
+                if let Some(warn) = self.core.vc_endpoint_warning.clone() {
+                    text(ui, &warn, 10.5, Weight::Regular, DANGER);
                 }
                 if !snap.server_error.is_empty() {
                     text(ui, &snap.server_error, 10.5, Weight::Regular, DANGER);

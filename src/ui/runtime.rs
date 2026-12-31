@@ -15,14 +15,15 @@ use crate::audio::isolation::{
     rank_sink_candidates, set_default_render_endpoint, IsolationManager, IsolationStatus,
     SinkCandidate,
 };
-use crate::audio::output::OutputControl;
+use crate::audio::output::{OutputControl, StreamMode};
 use crate::audio::sessions::{enumerate_audio_apps, AudioAppInfo};
 use crate::audio::system_volume::MasterVolume;
 use crate::autostart;
 use crate::engine::{Engine, EngineEvent, RouteSpec};
 use crate::logger;
 use crate::settings::{
-    pick_startup_profile, OutputEntry, OutputSettings, Profile, RouteSettings, Settings, SwitchRule,
+    pick_startup_profile, DedicatedRouteSettings, OutputEntry, OutputSettings, Profile,
+    RouteSettings, Settings, SwitchRule,
 };
 use crate::tray::{Tray, TrayAction, TrayState};
 use crossbeam_channel::{bounded, unbounded, Receiver, RecvTimeoutError, Sender};
@@ -38,6 +39,55 @@ const AUTOSAVE_CHECK_INTERVAL: Duration = Duration::from_millis(400);
 pub(super) const APPS_POLL_INTERVAL: Duration = Duration::from_millis(1800);
 pub(super) const HEADLESS_APPS_POLL_INTERVAL: Duration = Duration::from_millis(2500);
 pub(super) const HEADLESS_BOOT_RETRY_INTERVAL: Duration = Duration::from_millis(1000);
+const PENDING_ISOLATE_TIMEOUT: Duration = Duration::from_secs(12);
+const DEDICATED_CABLE_TIMEOUT: Duration = Duration::from_secs(25);
+const DEDICATED_CABLE_NAME_MAX: usize = 64;
+
+/// Application routée vers son propre câble virtuel exclusif.
+#[derive(Clone, Debug)]
+pub(super) struct DedicatedRouteState {
+    pub(super) exe_name: String,
+    pub(super) display_name: String,
+    pub(super) cable_name: String,
+    pub(super) serial: Option<String>,
+    device_id: Option<String>,
+    route_id: String,
+    previous_route: Option<RouteSettings>,
+    started_at: Instant,
+}
+
+impl DedicatedRouteState {
+    fn from_settings(d: &DedicatedRouteSettings) -> Self {
+        let exe = d.exe_name.trim().to_lowercase();
+        Self {
+            route_id: format!("app:{exe}"),
+            exe_name: exe,
+            display_name: d.display_name.clone(),
+            cable_name: d.cable_name.clone(),
+            serial: d.serial.clone(),
+            device_id: None,
+            previous_route: d.previous_route.clone(),
+            started_at: Instant::now(),
+        }
+    }
+
+    fn to_settings(&self) -> DedicatedRouteSettings {
+        DedicatedRouteSettings {
+            exe_name: self.exe_name.clone(),
+            display_name: self.display_name.clone(),
+            cable_name: self.cable_name.clone(),
+            serial: self.serial.clone(),
+            previous_route: self.previous_route.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PendingCableRemoval {
+    cable_name: String,
+    removed_serial: Option<String>,
+    since: Instant,
+}
 
 /// Écrivain disque asynchrone (dernier état gagnant) : empêche les écritures JSON
 /// ou les retries Windows Defender/OneDrive de bloquer le thread UI.
@@ -278,6 +328,13 @@ pub(super) struct AppCore {
     pub(super) virtual_cables: Arc<EmbeddedController>,
     last_vc_gen: u64,
     pub(super) pending_isolate_cable: Option<String>,
+    pending_isolate_since: Option<Instant>,
+    vc_endpoint_missing_since: Option<Instant>,
+    vc_last_auto_resync: Option<Instant>,
+    vc_auto_resync_attempts: u8,
+    pub(super) vc_endpoint_warning: Option<String>,
+    pub(super) dedicated_routes: Vec<DedicatedRouteState>,
+    dedicated_pending_removals: Vec<PendingCableRemoval>,
 
     pub(super) render: Vec<DeviceInfo>,
     pub(super) capture: Vec<DeviceInfo>,
@@ -356,6 +413,7 @@ impl AppCore {
         let mut window_size = None;
         let mut window_pos = None;
         let mut iso_previous_default = None;
+        let mut dedicated_routes: Vec<DedicatedRouteState> = Vec::new();
         let mut view = ActiveView::Sources;
 
         if let Some(s) = saved {
@@ -372,6 +430,11 @@ impl AppCore {
             window_size = s.window_size;
             window_pos = s.window_pos;
             iso_previous_default = s.isolation_previous_default.clone();
+            dedicated_routes = s
+                .dedicated_routes
+                .iter()
+                .map(DedicatedRouteState::from_settings)
+                .collect();
             if let Some(sel) = &s.selected {
                 view = ActiveView::Output(sel.clone());
             }
@@ -406,6 +469,13 @@ impl AppCore {
             virtual_cables,
             last_vc_gen: 0,
             pending_isolate_cable: None,
+            pending_isolate_since: None,
+            vc_endpoint_missing_since: None,
+            vc_last_auto_resync: None,
+            vc_auto_resync_attempts: 0,
+            vc_endpoint_warning: None,
+            dedicated_routes,
+            dedicated_pending_removals: Vec::new(),
             render: Vec::new(),
             capture: Vec::new(),
             devices_tx,
@@ -678,6 +748,69 @@ impl AppCore {
 
     // ------------------------------------------------------------ isolation
 
+    /// Nom de la sortie par défaut Windows si elle fait partie des sorties
+    /// actives DFW. Le mode exclusif sur cette sortie bloquerait toutes les
+    /// autres applications (elles ne peuvent plus ouvrir le périphérique).
+    pub(super) fn default_output_active_name(&self) -> Option<String> {
+        let def = self.render.iter().find(|d| d.is_default)?;
+        if self.order.contains(&def.id) || self.engine.has_output(&def.id) {
+            Some(def.short_name())
+        } else {
+            None
+        }
+    }
+
+    /// Force le mode partagé quand la sortie par défaut Windows figure dans
+    /// les sorties à démarrer (reprise de réglages / chargement de profil).
+    fn avoid_exclusive_on_default(&mut self, output_ids: &[String], context: &str) {
+        if self.engine.stream_mode != StreamMode::Exclusive {
+            return;
+        }
+        let Some(def) = self.render.iter().find(|d| d.is_default) else {
+            return;
+        };
+        if !output_ids.iter().any(|id| id == &def.id) {
+            return;
+        }
+        self.engine.stream_mode = StreamMode::Shared;
+        let name = def.short_name();
+        logger::warn(format!(
+            "Mode exclusif désactivé ({context}) : « {name} » est la sortie par défaut Windows ; le mode partagé évite de bloquer les autres applications."
+        ));
+        self.set_info(format!(
+            "Mode partagé activé : « {name} » est la sortie par défaut Windows (le mode exclusif bloquerait les autres applications)."
+        ));
+    }
+
+    /// Vérifie en cours d'exécution qu'aucune sortie exclusive ne verrouille
+    /// la sortie par défaut Windows (changement de sortie par défaut, hotplug,
+    /// profil…). Si c'est le cas, rebascule proprement toutes les sorties en
+    /// mode partagé.
+    pub(super) fn ensure_exclusive_safe(&mut self, _headless: bool) {
+        if self.engine.stream_mode != StreamMode::Exclusive {
+            return;
+        }
+        let Some(name) = self.default_output_active_name() else {
+            return;
+        };
+        match self.engine.set_stream_mode(StreamMode::Shared) {
+            Ok(()) => {
+                logger::warn(format!(
+                    "Mode exclusif désactivé automatiquement : « {name} » est la sortie par défaut Windows ; retour en mode partagé pour ne pas bloquer les autres applications."
+                ));
+                self.set_info(format!(
+                    "Mode partagé activé automatiquement : « {name} » est la sortie par défaut Windows."
+                ));
+                self.save_if_dirty();
+            }
+            Err(e) => {
+                logger::warn(format!(
+                    "Impossible de repasser en mode partagé pour « {name} » : {e}"
+                ));
+            }
+        }
+    }
+
     /// Premier puits réellement utilisable (flux partagé ouvrable), en essayant
     /// d'abord `preferred` puis tous les candidats classés par priorité. Évite
     /// de basculer la sortie par défaut Windows vers un câble virtuel bloqué
@@ -860,6 +993,7 @@ impl AppCore {
                         self.create_virtual_cable("DFW Audio".to_string(), true);
                     } else {
                         self.pending_isolate_cable = Some("DFW Audio".to_string());
+                        self.pending_isolate_since = Some(Instant::now());
                         self.virtual_cables.resync();
                         self.set_info(
                             "Synchronisation du câble virtuel « DFW Audio » pour l'isolation…",
@@ -886,6 +1020,436 @@ impl AppCore {
 
     // ------------------------------------------------------------ câbles virtuels intégrés
 
+    /// Vérifie que chaque câble configuré a bien un endpoint audio visible par
+    /// Windows. Si le port USB/IP est attaché mais que Windows n'a créé aucun
+    /// périphérique (attache fantôme, câble supprimé/recréé avec le même ID),
+    /// force une resynchronisation complète puis signale l'échec au lieu de
+    /// laisser l'isolation en attente et les avertissements de double lecture.
+    fn check_virtual_cable_endpoints(&mut self) {
+        let snap = self.virtual_cables.snapshot();
+        if snap.cables.is_empty() {
+            self.vc_endpoint_missing_since = None;
+            self.vc_last_auto_resync = None;
+            self.vc_auto_resync_attempts = 0;
+            self.vc_endpoint_warning = None;
+            return;
+        }
+        let missing: Vec<String> = snap
+            .cables
+            .iter()
+            .filter(|c| {
+                !self
+                    .render
+                    .iter()
+                    .any(|d| device_matches_cable_name(d, &c.name))
+            })
+            .map(|c| c.name.clone())
+            .collect();
+        if missing.is_empty() {
+            self.vc_endpoint_missing_since = None;
+            self.vc_last_auto_resync = None;
+            self.vc_auto_resync_attempts = 0;
+            self.vc_endpoint_warning = None;
+            return;
+        }
+
+        let since = *self.vc_endpoint_missing_since.get_or_insert_with(Instant::now);
+        if since.elapsed() < Duration::from_secs(6) {
+            return;
+        }
+        let cooldown_ok = self
+            .vc_last_auto_resync
+            .map(|t| t.elapsed() >= Duration::from_secs(15))
+            .unwrap_or(true);
+        if self.vc_auto_resync_attempts < 2 && cooldown_ok {
+            self.vc_auto_resync_attempts += 1;
+            self.vc_last_auto_resync = Some(Instant::now());
+            self.vc_endpoint_missing_since = Some(Instant::now());
+            let names = missing.join(", ");
+            let msg = format!(
+                "Câble(s) virtuel(s) absent(s) de Windows Sound : {names} — resynchronisation automatique ({}/2)…",
+                self.vc_auto_resync_attempts
+            );
+            logger::warn(msg.clone());
+            self.vc_endpoint_warning = Some(msg.clone());
+            self.set_info(msg);
+            self.virtual_cables.resync();
+            return;
+        }
+        if self.vc_auto_resync_attempts >= 2 {
+            let names = missing.join(", ");
+            let msg = format!(
+                "Le câble virtuel « {names} » est configuré mais absent de Windows Sound. Cliquez sur « Resynchroniser » ; si le problème persiste, réinstallez usbip-win2 ou redémarrez Windows."
+            );
+            if self.vc_endpoint_warning.as_deref() != Some(msg.as_str()) {
+                logger::warn(msg.clone());
+                self.vc_endpoint_warning = Some(msg.clone());
+                self.set_error(msg);
+            }
+        }
+    }
+
+
+    // ------------------------------------------------------------ routage dédié par appli
+
+    pub(super) fn is_dedicated_route_active(&self, exe_name: &str) -> bool {
+        let exe = exe_name.trim();
+        self.dedicated_routes
+            .iter()
+            .any(|d| d.exe_name.eq_ignore_ascii_case(exe))
+    }
+
+    fn unique_dedicated_cable_name(&self, display_name: &str, exe_name: &str) -> String {
+        let mut raw = display_name.trim().to_string();
+        if raw.is_empty() {
+            raw = exe_name
+                .trim_end_matches(".exe")
+                .replace(['_', '-'], " ");
+        }
+        let cleaned: String = raw
+            .chars()
+            .map(|c| {
+                if c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '(' | ')') {
+                    c
+                } else {
+                    ' '
+                }
+            })
+            .collect();
+        let mut base = cleaned
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if base.is_empty() {
+            base = "Application".to_string();
+        }
+        base = base.chars().take(DEDICATED_CABLE_NAME_MAX).collect();
+        base = base.trim().to_string();
+
+        let snap = self.virtual_cables.snapshot();
+        let mut used: Vec<String> = snap
+            .cables
+            .iter()
+            .map(|c| c.name.to_lowercase())
+            .collect();
+        used.extend(
+            self.dedicated_routes
+                .iter()
+                .map(|d| d.cable_name.to_lowercase()),
+        );
+        used.extend(
+            self.dedicated_pending_removals
+                .iter()
+                .map(|p| p.cable_name.to_lowercase()),
+        );
+        if !used.iter().any(|n| n == &base.to_lowercase()) {
+            return base;
+        }
+        for n in 2..1000u32 {
+            let suffix = format!(" ({n})");
+            let max_base = DEDICATED_CABLE_NAME_MAX.saturating_sub(suffix.len());
+            let prefix: String = base.chars().take(max_base).collect();
+            let candidate = format!("{}{}", prefix.trim_end(), suffix);
+            if !used.iter().any(|u| u == &candidate.to_lowercase()) {
+                return candidate;
+            }
+        }
+        format!("{} (appli)", base.chars().take(50).collect::<String>())
+    }
+
+    /// Active ou arrête le routage exclusif d'une application vers un câble
+    /// virtuel portant son nom. Le reste du PC conserve ses sorties et routes
+    /// habituelles, le câble dédié étant exclu de toutes les autres routes.
+    pub(super) fn toggle_dedicated_app_route(
+        &mut self,
+        exe_name: String,
+        display_name: String,
+    ) {
+        let exe = exe_name.trim().to_lowercase();
+        if exe.is_empty() {
+            return;
+        }
+        if let Some(idx) = self
+            .dedicated_routes
+            .iter()
+            .position(|d| d.exe_name.eq_ignore_ascii_case(&exe))
+        {
+            self.stop_dedicated_route_at(idx, true, true, true);
+            return;
+        }
+        let display = if display_name.trim().is_empty() {
+            exe.trim_end_matches(".exe").to_string()
+        } else {
+            display_name.trim().to_string()
+        };
+        let cable_name = self.unique_dedicated_cable_name(&display, &exe);
+        let route_id = format!("app:{exe}");
+        let previous_route = self
+            .engine
+            .routes()
+            .into_iter()
+            .find(|r| r.id == route_id)
+            .map(|r| RouteSettings::from_spec(&r));
+        self.dedicated_routes.push(DedicatedRouteState {
+            exe_name: exe,
+            display_name: display.clone(),
+            cable_name: cable_name.clone(),
+            serial: None,
+            device_id: None,
+            route_id,
+            previous_route,
+            started_at: Instant::now(),
+        });
+        self.virtual_cables.add_cable(cable_name.clone());
+        self.set_info(format!(
+            "Routage dédié : création du câble virtuel « {cable_name} » pour « {display} »…"
+        ));
+        self.save_if_dirty();
+    }
+
+    fn stop_dedicated_route_at(
+        &mut self,
+        idx: usize,
+        remove_cable: bool,
+        restore_route: bool,
+        notify: bool,
+    ) {
+        if idx >= self.dedicated_routes.len() {
+            return;
+        }
+        let state = self.dedicated_routes.remove(idx);
+        if let Some(out_id) = state.device_id.clone() {
+            let mut specs = self.engine.routes();
+            let mut changed = false;
+            for r in &mut specs {
+                let before = r.exclude_outputs.len();
+                r.exclude_outputs.retain(|x| x != &out_id);
+                if r.exclude_outputs.len() != before {
+                    changed = true;
+                }
+            }
+            if restore_route {
+                if let Some(pos) = specs.iter().position(|r| r.id == state.route_id) {
+                    if let Some(prev) = &state.previous_route {
+                        let ps = prev.to_spec();
+                        if specs[pos] != ps {
+                            specs[pos] = ps;
+                            changed = true;
+                        }
+                    } else {
+                        specs.remove(pos);
+                        changed = true;
+                    }
+                } else if let Some(prev) = &state.previous_route {
+                    specs.push(prev.to_spec());
+                    changed = true;
+                }
+            }
+            if changed {
+                self.engine.set_routes(specs);
+            }
+            if self.order.iter().any(|x| x == &out_id) {
+                self.engine.stop_output_detached(&out_id);
+                self.order.retain(|x| x != &out_id);
+            } else if self.engine.has_output(&out_id) {
+                self.engine.stop_output_detached(&out_id);
+            }
+            self.failed.retain(|f| f.id != out_id);
+            self.engine.discard_failed_output(&out_id);
+            self.auto_retrying.remove(&out_id);
+            self.retry_attempts.remove(&out_id);
+            if matches!(&self.view, ActiveView::Output(cur) if cur == &out_id) {
+                self.view = self
+                    .order
+                    .first()
+                    .cloned()
+                    .map(ActiveView::Output)
+                    .unwrap_or(ActiveView::Sources);
+            }
+        }
+        if remove_cable {
+            let known_serial = state.serial.clone().or_else(|| {
+                self.virtual_cables
+                    .snapshot()
+                    .cables
+                    .into_iter()
+                    .find(|c| c.name.eq_ignore_ascii_case(&state.cable_name))
+                    .map(|c| c.serial)
+            });
+            if let Some(serial) = known_serial {
+                self.virtual_cables.remove_cable(serial);
+            } else {
+                self.dedicated_pending_removals.push(PendingCableRemoval {
+                    cable_name: state.cable_name.clone(),
+                    removed_serial: None,
+                    since: Instant::now(),
+                });
+            }
+        }
+        if notify {
+            self.set_info(format!(
+                "Routage dédié arrêté : « {} » revient à la normale et son câble est supprimé.",
+                state.display_name
+            ));
+        }
+        self.save_if_dirty();
+    }
+
+    fn poll_dedicated_routes(&mut self) {
+        let cables = self.virtual_cables.snapshot().cables;
+
+        // Supprime les câbles dont la suppression avait été demandée avant que
+        // leur création asynchrone n'ait fourni un numéro de série.
+        let pending = std::mem::take(&mut self.dedicated_pending_removals);
+        let mut keep = Vec::new();
+        for mut p in pending {
+            if let Some(cable) = cables
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case(&p.cable_name))
+            {
+                if p.removed_serial.as_deref() != Some(cable.serial.as_str()) {
+                    p.removed_serial = Some(cable.serial.clone());
+                    self.virtual_cables.remove_cable(cable.serial.clone());
+                }
+                keep.push(p);
+            } else if p.removed_serial.is_none() && p.since.elapsed() < DEDICATED_CABLE_TIMEOUT
+            {
+                keep.push(p);
+            }
+        }
+        self.dedicated_pending_removals = keep;
+
+        let mut idx = 0usize;
+        while idx < self.dedicated_routes.len() {
+            let cable_name = self.dedicated_routes[idx].cable_name.clone();
+            let serial = self.dedicated_routes[idx].serial.clone();
+            let started = self.dedicated_routes[idx].started_at;
+            let found_cable = cables
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case(&cable_name))
+                .cloned();
+
+            match (&serial, &found_cable) {
+                (None, Some(c)) => {
+                    self.dedicated_routes[idx].serial = Some(c.serial.clone());
+                    self.save_if_dirty();
+                }
+                (Some(_), None) => {
+                    let display = self.dedicated_routes[idx].display_name.clone();
+                    self.stop_dedicated_route_at(idx, false, true, false);
+                    self.set_error(format!(
+                        "Le câble virtuel « {cable_name} » a été supprimé : le routage dédié de « {display} » est arrêté."
+                    ));
+                    continue;
+                }
+                (None, None) if started.elapsed() >= DEDICATED_CABLE_TIMEOUT => {
+                    let display = self.dedicated_routes[idx].display_name.clone();
+                    self.stop_dedicated_route_at(idx, false, true, false);
+                    self.set_error(format!(
+                        "Impossible de créer le câble virtuel « {cable_name} » pour « {display} » : routage dédié annulé."
+                    ));
+                    continue;
+                }
+                _ => {}
+            }
+            if self.dedicated_routes[idx].serial.is_none() {
+                idx += 1;
+                continue;
+            }
+
+            let current = self
+                .render
+                .iter()
+                .find(|d| device_matches_cable_name(d, &cable_name))
+                .map(|d| d.id.clone());
+            let dev_id = if let Some(cur) = current {
+                if self.dedicated_routes[idx].device_id.as_deref() != Some(cur.as_str()) {
+                    self.dedicated_routes[idx].device_id = Some(cur.clone());
+                    self.save_if_dirty();
+                }
+                Some(cur)
+            } else {
+                self.dedicated_routes[idx].device_id.clone()
+            };
+            let Some(dev_id) = dev_id else {
+                idx += 1;
+                continue;
+            };
+            if !self.render.iter().any(|d| d.id == dev_id) {
+                idx += 1;
+                continue;
+            }
+
+            if !self.order.contains(&dev_id) && !self.failed.iter().any(|f| f.id == dev_id) {
+                match self.engine.start_output(dev_id.clone()) {
+                    Ok(_) => {
+                        self.order.push(dev_id.clone());
+                        self.auto_retrying.remove(&dev_id);
+                        self.retry_attempts.remove(&dev_id);
+                    }
+                    Err(e) => {
+                        if let Some(ctl) = self.engine.take_stopped_output(&dev_id) {
+                            self.push_failed(
+                                dev_id.clone(),
+                                ctl,
+                                e,
+                                Instant::now() + failed_retry_delay(0),
+                            );
+                        }
+                    }
+                }
+            }
+
+            if self.order.contains(&dev_id) {
+                let route_id = self.dedicated_routes[idx].route_id.clone();
+                let exe = self.dedicated_routes[idx].exe_name.clone();
+                let display = self.dedicated_routes[idx].display_name.clone();
+                let mut specs = self.engine.routes();
+                let mut changed = false;
+                if let Some(r) = specs.iter_mut().find(|r| r.id == route_id) {
+                    let outputs_ok =
+                        r.outputs.len() == 1 && r.outputs.first().map(String::as_str) == Some(dev_id.as_str());
+                    if !r.enabled
+                        || r.route_to_all
+                        || !outputs_ok
+                        || r.exclude_outputs.iter().any(|x| x == &dev_id)
+                    {
+                        r.enabled = true;
+                        r.route_to_all = false;
+                        r.outputs = vec![dev_id.clone()];
+                        r.exclude_outputs.retain(|x| x != &dev_id);
+                        changed = true;
+                    }
+                } else {
+                    specs.push(RouteSpec {
+                        id: route_id.clone(),
+                        target: CaptureTarget::App {
+                            exe_name: exe,
+                            display_name: display,
+                        },
+                        enabled: true,
+                        route_to_all: false,
+                        outputs: vec![dev_id.clone()],
+                        exclude_outputs: Vec::new(),
+                        gain_db: 0.0,
+                        mute: false,
+                    });
+                    changed = true;
+                }
+                for r in &mut specs {
+                    if r.id != route_id && !r.exclude_outputs.iter().any(|x| x == &dev_id) {
+                        r.exclude_outputs.push(dev_id.clone());
+                        changed = true;
+                    }
+                }
+                if changed {
+                    self.engine.set_routes(specs);
+                }
+            }
+            idx += 1;
+        }
+    }
+
     pub(super) fn managed_cable_names(&self) -> Vec<String> {
         self.virtual_cables
             .snapshot()
@@ -905,6 +1469,7 @@ impl AppCore {
         };
         if auto_isolate_on_ready {
             self.pending_isolate_cable = Some(normalized.clone());
+            self.pending_isolate_since = Some(Instant::now());
         }
         self.virtual_cables.add_cable(normalized.clone());
         self.set_info(format!("Création du câble virtuel « {normalized} » demandée…"));
@@ -930,6 +1495,7 @@ impl AppCore {
             .unwrap_or(false)
         {
             self.pending_isolate_cable = None;
+            self.pending_isolate_since = None;
         }
         self.virtual_cables.remove_cable(serial.to_string());
         self.set_info(format!("Suppression du câble virtuel « {cable_name} » demandée…"));
@@ -969,6 +1535,7 @@ impl AppCore {
                 .cloned()
             {
                 self.pending_isolate_cable = None;
+                self.pending_isolate_since = None;
                 let flag = self.master.sink_force_muted_flag();
                 if self.isolation.is_managed() {
                     self.isolation.restore(&flag);
@@ -981,6 +1548,18 @@ impl AppCore {
                 };
                 self.activate_best_isolation(Some(&sink), headless);
                 return;
+            }
+            let since = *self.pending_isolate_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= PENDING_ISOLATE_TIMEOUT {
+                self.pending_isolate_cable = None;
+                self.pending_isolate_since = None;
+                logger::warn(format!(
+                    "Isolation anti-écho : le câble virtuel « {target_name} » n'est pas apparu dans Windows après {} s.",
+                    PENDING_ISOLATE_TIMEOUT.as_secs()
+                ));
+                self.set_error(format!(
+                    "Le câble virtuel « {target_name} » n'a pas été détecté par Windows : isolation annulée. Vérifiez les câbles virtuels puis réessayez."
+                ));
             }
         }
 
@@ -1047,6 +1626,7 @@ impl AppCore {
                     }
                     HotplugEvent::DefaultChanged => {
                         self.master.refresh();
+                        self.request_devices(true, headless);
                     }
                     _ => {}
                 }
@@ -1097,6 +1677,7 @@ impl AppCore {
             if self.pending_restore.is_some() && !self.render.is_empty() {
                 self.restore_settings(headless);
             }
+            self.ensure_exclusive_safe(headless);
             self.check_virtual_cable_isolation(headless);
             if self.pending_restore.is_none() {
                 self.evaluate_device_switcher(headless);
@@ -1211,6 +1792,8 @@ impl AppCore {
         }
 
         self.poll_failed_retries();
+        self.poll_dedicated_routes();
+        self.check_virtual_cable_endpoints();
         self.sync_tray_state();
     }
 
@@ -1221,6 +1804,8 @@ impl AppCore {
         let Some(saved) = self.pending_restore.take() else {
             return;
         };
+        let saved_ids: Vec<String> = saved.outputs.iter().map(|o| o.device_id.clone()).collect();
+        self.avoid_exclusive_on_default(&saved_ids, "démarrage");
         let mut unavailable = 0usize;
         for entry in &saved.outputs {
             let id = entry.device_id.clone();
@@ -1353,6 +1938,11 @@ impl AppCore {
             window_size: self.window_size,
             window_pos: self.window_pos,
             isolation_previous_default: self.iso_previous_default.clone(),
+            dedicated_routes: self
+                .dedicated_routes
+                .iter()
+                .map(DedicatedRouteState::to_settings)
+                .collect(),
         }
     }
 
@@ -1771,6 +2361,8 @@ impl AppCore {
         };
         self.engine.latency = prof.latency;
         self.engine.stream_mode = prof.stream_mode;
+        let prof_ids: Vec<String> = prof.outputs.iter().map(|o| o.device_id.clone()).collect();
+        self.avoid_exclusive_on_default(&prof_ids, "profil");
 
         let old_ids = self.order.clone();
         for id in old_ids {
@@ -1957,6 +2549,7 @@ impl AppCore {
             enabled: true,
             route_to_all: false,
             outputs: self.order.iter().take(1).cloned().collect(),
+            exclude_outputs: Vec::new(),
             gain_db: 0.0,
             mute: false,
         };
@@ -1976,6 +2569,7 @@ impl AppCore {
             enabled: true,
             route_to_all: true,
             outputs: Vec::new(),
+            exclude_outputs: Vec::new(),
             gain_db: 0.0,
             mute: false,
         };

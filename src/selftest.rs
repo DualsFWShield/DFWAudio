@@ -174,6 +174,7 @@ pub fn run_selftest() -> i32 {
             enabled: true,
             route_to_all: true,
             outputs: Vec::new(),
+            exclude_outputs: Vec::new(),
             gain_db: 0.0,
             mute: false,
         });
