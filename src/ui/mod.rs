@@ -2585,6 +2585,9 @@ impl<'a> Host<'a> {
         let mut do_start_svc = false;
         let mut do_uninstall_svc = false;
 
+        let controls_enabled = snap.driver_installed && snap.busy_message.is_none();
+        let has_sync_error = matches!(snap.sync_status, Some((StatusTone::Error, _)));
+
         ui.keyed("vc_card", |ui| {
             fast_card(ui, |ui| {
                 let w = ui.available_width();
@@ -2603,7 +2606,7 @@ impl<'a> Host<'a> {
                     if small_chip(ui, "Actualiser", false, VIOLET).clicked {
                         do_refresh = true;
                     }
-                    if snap.driver_installed
+                    if controls_enabled
                         && !snap.cables.is_empty()
                         && small_chip(ui, "Resynchroniser", false, ACCENT).clicked
                     {
@@ -2627,8 +2630,10 @@ impl<'a> Host<'a> {
                 if let Some((tone, txt)) = &snap.sync_status {
                     text(ui, txt, 10.5, Weight::Regular, tone_color(*tone));
                 }
-                if let Some(warn) = self.core.vc_endpoint_warning.clone() {
-                    text(ui, &warn, 10.5, Weight::Regular, DANGER);
+                if !has_sync_error {
+                    if let Some(warn) = self.core.vc_endpoint_warning.clone() {
+                        text(ui, &warn, 10.5, Weight::Regular, DANGER);
+                    }
                 }
                 if !snap.server_error.is_empty() {
                     text(ui, &snap.server_error, 10.5, Weight::Regular, DANGER);
@@ -2698,7 +2703,6 @@ impl<'a> Host<'a> {
                     .cables
                     .iter()
                     .any(|c| c.name.eq_ignore_ascii_case("DFW Audio"));
-                let controls_enabled = snap.driver_installed && snap.busy_message.is_none();
 
                 if !has_dfw_iso && controls_enabled {
                     let lbl = "+ Créer câble d'isolation « DFW Audio »";
@@ -2781,9 +2785,13 @@ impl<'a> Host<'a> {
                                         }
                                     });
                                     ui.row(|ui| {
-                                        if small_chip(ui, "Supprimer", false, DANGER).clicked {
-                                            remove_cable =
-                                                Some((cable.serial.clone(), cable.name.clone()));
+                                        if controls_enabled {
+                                            if small_chip(ui, "Supprimer", false, DANGER).clicked {
+                                                remove_cable =
+                                                    Some((cable.serial.clone(), cable.name.clone()));
+                                            }
+                                        } else {
+                                            let _ = badge(ui, "Occupé…", WARN);
                                         }
                                         if let Some(cid) = &capture_match {
                                             if small_chip(ui, "+ Router entrée", false, OK).clicked {
@@ -2854,11 +2862,10 @@ impl<'a> Host<'a> {
             self.core.virtual_cables.download_and_install_driver();
         }
         if do_refresh {
-            self.core.virtual_cables.refresh_environment();
-            self.core.request_devices(true, false);
+            self.core.refresh_virtual_cables();
         }
         if do_resync {
-            self.core.virtual_cables.resync();
+            self.core.resync_virtual_cables();
         }
         if let Some((name, auto_iso)) = create_name {
             self.core.create_virtual_cable(name, auto_iso);

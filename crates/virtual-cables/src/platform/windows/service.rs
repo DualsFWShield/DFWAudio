@@ -244,15 +244,9 @@ pub fn install_service(config: &Path, logger: &Logger) -> Result<(), String> {
     }
 
     create_service_folder(&folder, FOLDER_SECURITY)?;
-    // Préserve les câbles déjà configurés dans le service lors d'une mise à jour si
-    // la config utilisateur passée en paramètre n'en contient aucun.
+    // Préserve toujours les câbles déjà configurés dans le service lors d'une mise à jour
+    // pour éviter qu'un ancien fichier %APPDATA% n'écrase la configuration active.
     let incoming_cfg = fs::read(config).ok();
-    let incoming_has_cables = incoming_cfg
-        .as_deref()
-        .and_then(|b| std::str::from_utf8(b).ok())
-        .and_then(|s| crate::config::parse_config(s).ok())
-        .map(|c| !crate::config::config_cables(&c).is_empty())
-        .unwrap_or(false);
     let prev_has_cables = previous_cfg
         .as_deref()
         .and_then(|b| std::str::from_utf8(b).ok())
@@ -260,7 +254,7 @@ pub fn install_service(config: &Path, logger: &Logger) -> Result<(), String> {
         .map(|c| !crate::config::config_cables(&c).is_empty())
         .unwrap_or(false);
 
-    let chosen_cfg = if !incoming_has_cables && prev_has_cables {
+    let chosen_cfg = if prev_has_cables {
         logf!(logger, "Preserving existing service virtual cables configuration");
         previous_cfg
     } else {

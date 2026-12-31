@@ -181,6 +181,7 @@ mod imp {
 
     const USBIP_RELEASE_PAGE: &str = "https://github.com/vadimgrn/usbip-win2/releases/latest";
     const ENV_POLL_INTERVAL: Duration = Duration::from_secs(2);
+    const ENV_POLL_INTERVAL_BUSY: Duration = Duration::from_millis(500);
 
     fn map_tone(t: Tone) -> StatusTone {
         match t {
@@ -418,7 +419,14 @@ mod imp {
         pub fn snapshot(self: &Arc<Self>) -> CableStatusSnapshot {
             let need_env = {
                 let g = self.lock();
-                !g.env_refreshing && g.last_env_check.elapsed() >= ENV_POLL_INTERVAL
+                let interval = if g.busy_message.is_some()
+                    || matches!(g.remote.status, Some((Tone::Pending, _)))
+                {
+                    ENV_POLL_INTERVAL_BUSY
+                } else {
+                    ENV_POLL_INTERVAL
+                };
+                !g.env_refreshing && g.last_env_check.elapsed() >= interval
             };
             if need_env {
                 self.refresh_environment_silent();
@@ -486,6 +494,9 @@ mod imp {
                 };
                 {
                     let mut g = ctrl.lock();
+                    if g.busy_message.is_some() {
+                        return;
+                    }
                     g.action_error = None;
                     g.busy_message = Some(format!("Création du câble « {normalized} »…"));
                 }
@@ -525,6 +536,9 @@ mod imp {
             std::thread::spawn(move || {
                 {
                     let mut g = ctrl.lock();
+                    if g.busy_message.is_some() {
+                        return;
+                    }
                     g.action_error = None;
                     g.busy_message = Some("Suppression du câble…".to_string());
                 }
@@ -564,8 +578,11 @@ mod imp {
             std::thread::spawn(move || {
                 {
                     let mut g = ctrl.lock();
+                    if g.busy_message.is_some() {
+                        return;
+                    }
                     g.action_error = None;
-                    g.busy_message = Some("Resynchronisation des câbles…".to_string());
+                    g.busy_message = Some("Resynchronisation des câbles virtuels…".to_string());
                 }
                 (ctrl.wake)();
 
@@ -970,18 +987,27 @@ mod imp {
     pub(crate) fn run_setup_default(logger: &crate::logging::Logger) -> i32 {
         ensure_config_file(logger);
 
-        let mut cables = config_cables(&parse_config(&load_config_content()).unwrap_or_default());
-        if cables.is_empty() {
-            let svc_cfg_path = service_data_dir().join(config_file_name());
-            if let Ok(raw) = std::fs::read_to_string(&svc_cfg_path)
+        let svc_cfg_path = service_data_dir().join(config_file_name());
+        let mut cables = if service_state() != ServiceState::NotInstalled {
+            std::fs::read_to_string(&svc_cfg_path)
+                .ok()
+                .and_then(|raw| parse_config(&raw).ok())
+                .map(|parsed| config_cables(&parsed))
+                .filter(|c| !c.is_empty())
+                .unwrap_or_else(|| config_cables(&parse_config(&load_config_content()).unwrap_or_default()))
+        } else {
+            let mut list = config_cables(&parse_config(&load_config_content()).unwrap_or_default());
+            if list.is_empty()
+                && let Ok(raw) = std::fs::read_to_string(&svc_cfg_path)
                 && let Ok(parsed) = parse_config(&raw)
             {
                 let svc_cables = config_cables(&parsed);
                 if !svc_cables.is_empty() {
-                    cables = svc_cables;
+                    list = svc_cables;
                 }
             }
-        }
+            list
+        };
         match ensure_default_cable_in_list(&mut cables) {
             Ok(added) => {
                 if added || !config_file_path().exists() {

@@ -39,7 +39,7 @@ const AUTOSAVE_CHECK_INTERVAL: Duration = Duration::from_millis(400);
 pub(super) const APPS_POLL_INTERVAL: Duration = Duration::from_millis(1800);
 pub(super) const HEADLESS_APPS_POLL_INTERVAL: Duration = Duration::from_millis(2500);
 pub(super) const HEADLESS_BOOT_RETRY_INTERVAL: Duration = Duration::from_millis(1000);
-const PENDING_ISOLATE_TIMEOUT: Duration = Duration::from_secs(12);
+const PENDING_ISOLATE_TIMEOUT: Duration = Duration::from_secs(20);
 const DEDICATED_CABLE_TIMEOUT: Duration = Duration::from_secs(25);
 const DEDICATED_CABLE_NAME_MAX: usize = 64;
 
@@ -1053,22 +1053,42 @@ impl AppCore {
             return;
         }
 
+        // Ne pas interrompre une opération déjà en cours (ajout, suppression, resync, reset UDE).
+        if snap.busy_message.is_some()
+            || matches!(
+                snap.sync_status,
+                Some((dfw_virtual_cables::embedded::StatusTone::Pending, _))
+            )
+        {
+            self.vc_endpoint_missing_since = Some(Instant::now());
+            return;
+        }
+
+        // Si le service signale déjà une erreur explicite, ne pas relancer de resync en boucle
+        // ni doubler le message affiché dans la carte.
+        if matches!(
+            snap.sync_status,
+            Some((dfw_virtual_cables::embedded::StatusTone::Error, _))
+        ) {
+            self.vc_endpoint_warning = None;
+            return;
+        }
+
         let since = *self.vc_endpoint_missing_since.get_or_insert_with(Instant::now);
-        if since.elapsed() < Duration::from_secs(6) {
+        if since.elapsed() < Duration::from_secs(8) {
             return;
         }
         let cooldown_ok = self
             .vc_last_auto_resync
-            .map(|t| t.elapsed() >= Duration::from_secs(15))
+            .map(|t| t.elapsed() >= Duration::from_secs(20))
             .unwrap_or(true);
-        if self.vc_auto_resync_attempts < 2 && cooldown_ok {
+        if self.vc_auto_resync_attempts < 1 && cooldown_ok {
             self.vc_auto_resync_attempts += 1;
             self.vc_last_auto_resync = Some(Instant::now());
             self.vc_endpoint_missing_since = Some(Instant::now());
             let names = missing.join(", ");
             let msg = format!(
-                "Câble(s) virtuel(s) absent(s) de Windows Sound : {names} — resynchronisation automatique ({}/2)…",
-                self.vc_auto_resync_attempts
+                "Câble(s) virtuel(s) absent(s) de Windows Sound : {names} — resynchronisation automatique (1/1)…"
             );
             logger::warn(msg.clone());
             self.vc_endpoint_warning = Some(msg.clone());
@@ -1076,10 +1096,10 @@ impl AppCore {
             self.virtual_cables.resync();
             return;
         }
-        if self.vc_auto_resync_attempts >= 2 {
+        if self.vc_auto_resync_attempts >= 1 {
             let names = missing.join(", ");
             let msg = format!(
-                "Le câble virtuel « {names} » est configuré mais absent de Windows Sound. Cliquez sur « Resynchroniser » ; si le problème persiste, réinstallez usbip-win2 ou redémarrez Windows."
+                "Le câble virtuel « {names} » est configuré mais absent de Windows Sound. Cliquez sur « Resynchroniser » ; si le problème persiste, redémarrez Windows ou réinstallez usbip-win2."
             );
             if self.vc_endpoint_warning.as_deref() != Some(msg.as_str()) {
                 logger::warn(msg.clone());
@@ -1459,6 +1479,21 @@ impl AppCore {
             .collect()
     }
 
+    pub(super) fn resync_virtual_cables(&mut self) {
+        self.vc_auto_resync_attempts = 0;
+        self.vc_endpoint_missing_since = Some(Instant::now());
+        self.vc_last_auto_resync = Some(Instant::now());
+        self.vc_endpoint_warning = None;
+        self.virtual_cables.resync();
+        self.set_info("Resynchronisation des câbles virtuels en cours…");
+    }
+
+    pub(super) fn refresh_virtual_cables(&mut self) {
+        self.virtual_cables.refresh_environment();
+        self.request_devices(true, false);
+        self.set_info("Actualisation des câbles virtuels et périphériques audio…");
+    }
+
     pub(super) fn create_virtual_cable(&mut self, name: String, auto_isolate_on_ready: bool) {
         let normalized = match dfw_virtual_cables::embedded::normalize_cable_name(&name) {
             Ok(n) => n,
@@ -1471,6 +1506,9 @@ impl AppCore {
             self.pending_isolate_cable = Some(normalized.clone());
             self.pending_isolate_since = Some(Instant::now());
         }
+        self.vc_auto_resync_attempts = 0;
+        self.vc_endpoint_missing_since = Some(Instant::now());
+        self.vc_endpoint_warning = None;
         self.virtual_cables.add_cable(normalized.clone());
         self.set_info(format!("Création du câble virtuel « {normalized} » demandée…"));
     }
@@ -1497,6 +1535,9 @@ impl AppCore {
             self.pending_isolate_cable = None;
             self.pending_isolate_since = None;
         }
+        self.vc_auto_resync_attempts = 0;
+        self.vc_endpoint_missing_since = Some(Instant::now());
+        self.vc_endpoint_warning = None;
         self.virtual_cables.remove_cable(serial.to_string());
         self.set_info(format!("Suppression du câble virtuel « {cable_name} » demandée…"));
     }

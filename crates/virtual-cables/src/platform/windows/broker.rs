@@ -15,8 +15,12 @@ use windows_sys::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
-use super::attach::{ServerTarget, find_usbip_executable, remove_cable_device, run_attach_helper};
-use super::control::{Tone, cable_ids, clear_status, logger, server_address, set_status};
+use super::attach::{
+    ResetOutcome, ServerTarget, cable_instance_id, detach_cable_bus, find_usbip_executable,
+    is_devnode_present, remove_cable_device, reset_ude_controller, run_attach_helper,
+    run_attach_helper_with_health, wait_cables_present,
+};
+use super::control::{Tone, cables, clear_status, logger, server_address, set_status};
 use super::win::{is_elevated, main_window, wide};
 use crate::config::{Cable, MAX_CABLE_ID, MAX_CABLES, is_valid_serial};
 use crate::logf;
@@ -36,7 +40,11 @@ enum Link {
 /// A change to make in Windows.
 enum Request<'a> {
     /// Attach exactly these cables; with `full`, attach every one again.
-    Sync(&'a [u32], bool),
+    Sync(&'a [Cable], bool),
+    /// Detach a cable's USB/IP port before the server stops exporting it.
+    Detach(u32),
+    /// Reset the stuck `usbip-win2` UDE virtual host controller.
+    ResetUde,
     /// Delete a removed cable's devices.
     Forget(&'a Cable),
     /// Detach every cable, as the server is about to stop.
@@ -58,20 +66,46 @@ impl Link {
         let conn = match self {
             Link::Direct(target) => {
                 return Ok(match request {
-                    Request::Sync(ids, full) => run_attach_helper(ids, *full, target, logger),
+                    Request::Sync(list, full) => {
+                        let ids: Vec<u32> = list.iter().map(|c| c.id).collect();
+                        let healthy_ids: Vec<u32> = if *full {
+                            Vec::new()
+                        } else {
+                            list.iter()
+                                .filter(|c| is_devnode_present(&cable_instance_id(c.id, &c.serial)))
+                                .map(|c| c.id)
+                                .collect()
+                        };
+                        run_attach_helper_with_health(&ids, &healthy_ids, *full, target, logger)
+                    }
+                    Request::Detach(id) => detach_cable_bus(*id, target, logger),
+                    Request::ResetUde => match reset_ude_controller(target, logger) {
+                        ResetOutcome::Restarted => Ok(()),
+                        ResetOutcome::RebootRequired => Err("REBOOT".to_string()),
+                        ResetOutcome::Failed(err) => Err(err),
+                    },
                     Request::Forget(cable) => remove_cable_device(cable.id, &cable.serial, logger),
                     Request::Quit => run_attach_helper(&[], false, target, logger),
                 });
             }
             Link::Broker(conn) => conn,
         };
-        let line = match request {
-            Request::Sync(ids, full) => sync_request(ids, *full),
-            Request::Forget(cable) => forget_request(cable.id, &cable.serial),
-            Request::Quit => "QUIT\n".to_string(),
+        let (line, timeout_secs) = match request {
+            Request::Sync(list, full) => {
+                let ids: Vec<u32> = list.iter().map(|c| c.id).collect();
+                let need_full = *full
+                    || list
+                        .iter()
+                        .any(|c| !is_devnode_present(&cable_instance_id(c.id, &c.serial)));
+                (sync_request(&ids, need_full), 45)
+            }
+            Request::Detach(id) => (format!("DETACH {id}\n"), 45),
+            Request::ResetUde => ("RESET_UDE\n".to_string(), 60),
+            Request::Forget(cable) => (forget_request(cable.id, &cable.serial), 45),
+            Request::Quit => ("QUIT\n".to_string(), 45),
         };
-        let _ = conn.set_read_timeout(Some(Duration::from_secs(45)));
-        let _ = conn.set_write_timeout(Some(Duration::from_secs(45)));
+        let _ = conn.set_read_timeout(Some(Duration::from_secs(timeout_secs)));
+        let _ = conn.set_write_timeout(Some(Duration::from_secs(timeout_secs)));
         let reply = (&*conn).write_all(line.as_bytes()).map_err(|err| err.to_string()).and_then(|()| read_line(conn));
         let _ = conn.set_read_timeout(None);
         let _ = conn.set_write_timeout(None);
@@ -79,6 +113,14 @@ impl Link {
             "OK" => Ok(()),
             reply => Err(reply.to_string()),
         })
+    }
+
+    fn reset_ude(&self, logger: &Logger) -> Result<ResetOutcome, String> {
+        match self.request(&Request::ResetUde, logger)? {
+            Ok(()) => Ok(ResetOutcome::Restarted),
+            Err(reply) if reply == "REBOOT" => Ok(ResetOutcome::RebootRequired),
+            Err(err) => Ok(ResetOutcome::Failed(err)),
+        }
     }
 
     fn close(&self) {
@@ -98,8 +140,8 @@ struct Connection {
 
 struct Broker {
     conn: Option<Connection>,
-    /// The IDs of the cables Windows should have.
-    desired: Vec<u32>,
+    /// The cables Windows should have.
+    desired: Vec<Cable>,
     /// Removed cables whose Windows devices are still to be deleted.
     removed: Vec<Cable>,
     starting: bool,
@@ -138,8 +180,8 @@ fn new_broker_token() -> Result<String, String> {
 }
 
 pub fn start_cable_broker() {
-    let ids = cable_ids();
-    if ids.is_empty() && broker().removed.is_empty() {
+    let desired = cables();
+    if desired.is_empty() && broker().removed.is_empty() {
         return; // nothing to attach or delete, so no reason to ask for elevation
     }
     {
@@ -148,7 +190,7 @@ pub fn start_cable_broker() {
             return;
         }
         b.starting = true;
-        b.desired = ids;
+        b.desired = desired;
     }
     let logger = logger();
 
@@ -295,13 +337,14 @@ fn read_line(mut conn: &TcpStream) -> Result<String, String> {
 /// Synchronizes Windows Sound again from scratch, for recovering from a
 /// failure: every cable is detached and attached again, and the elevated
 /// broker is started again if it is gone.
+#[allow(dead_code)]
 pub fn resync_cables() {
     let nothing_to_do = {
         let mut b = broker();
         if let Some(conn) = b.conn.as_mut() {
             conn.synced = false;
         }
-        b.conn.is_none() && b.removed.is_empty() && cable_ids().is_empty()
+        b.conn.is_none() && b.removed.is_empty() && cables().is_empty()
     };
     if nothing_to_do {
         clear_status(); // no cables, so Windows has nothing to be out of line with
@@ -310,10 +353,60 @@ pub fn resync_cables() {
     request_cable_sync();
 }
 
+/// Synchronizes Windows Sound from scratch and waits for completion when the
+/// broker/direct link is already connected.
+pub fn resync_cables_blocking() -> Result<(), String> {
+    let (connected, starting, nothing_to_do) = {
+        let mut b = broker();
+        if let Some(conn) = b.conn.as_mut() {
+            conn.synced = false;
+        }
+        let current = cables();
+        let nothing = b.conn.is_none() && b.removed.is_empty() && current.is_empty();
+        b.desired = current;
+        (b.conn.is_some(), b.starting, nothing)
+    };
+    if nothing_to_do {
+        clear_status();
+        return Ok(());
+    }
+    if connected {
+        return sync_cable_devices_inner(true);
+    }
+    if !starting {
+        start_cable_broker();
+    }
+    Ok(())
+}
+
+/// Detaches `cable`'s USB/IP port before the server stops exporting it, so
+/// `usbip.exe` can cleanly unplug the child device instead of dropping TCP.
+pub fn detach_cable_before_remove(cable: &Cable) {
+    let _command = COMMAND.lock().unwrap_or_else(|p| p.into_inner());
+    let link = {
+        let b = broker();
+        b.conn.as_ref().and_then(|c| Some((c.id, c.link.handle()?)))
+    };
+    let Some((id, link)) = link else {
+        return;
+    };
+    let logger = logger();
+    match link.request(&Request::Detach(cable.id), &logger) {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => logf!(logger, "Pre-remove detach of {} failed: {err}", cable.id),
+        Err(err) => {
+            logf!(logger, "Lost the administrator broker during pre-remove detach: {err}");
+            link.close();
+            clear_broker_connection(id);
+        }
+    }
+}
+
+#[allow(dead_code)]
 pub fn request_cable_sync() {
     let (connected, starting) = {
         let mut b = broker();
-        b.desired = cable_ids();
+        b.desired = cables();
         (b.conn.is_some(), b.starting)
     };
     if connected {
@@ -323,6 +416,23 @@ pub fn request_cable_sync() {
     if !starting {
         start_cable_broker();
     }
+}
+
+/// Applies the latest cable list synchronously when the broker/direct link is
+/// already connected, returning the real PnP synchronization result.
+pub fn request_cable_sync_blocking() -> Result<(), String> {
+    let (connected, starting) = {
+        let mut b = broker();
+        b.desired = cables();
+        (b.conn.is_some(), b.starting)
+    };
+    if connected {
+        return sync_cable_devices_inner(true);
+    }
+    if !starting {
+        start_cable_broker();
+    }
+    Ok(())
 }
 
 /// Deletes the Windows devices of each removed cable. A cable whose request
@@ -359,46 +469,120 @@ pub fn forget_cable_devices(cable: &Cable) {
     }
 }
 
-/// Attaches the cables Windows should have. The list is read once this
-/// synchronization has the connection to itself, so whichever runs last
-/// applies the latest list, however the threads that asked for them are
-/// scheduled.
+/// Attaches the cables Windows should have, verifies that Windows actually
+/// enumerates their USB PnP devnodes, and automatically attempts to reset the
+/// `usbip-win2` UDE virtual host controller if a cable fails to appear.
 fn sync_cable_devices() {
+    let _ = sync_cable_devices_inner(true);
+}
+
+fn sync_cable_devices_inner(allow_reset: bool) -> Result<(), String> {
     let _command = COMMAND.lock().unwrap_or_else(|p| p.into_inner());
     let logger = logger();
     let connection = {
         let b = broker();
         b.conn.as_ref().and_then(|c| Some((c.id, c.link.handle()?, !c.synced, b.desired.clone())))
     };
-    let Some((id, link, full, ids)) = connection else {
-        return;
+    let Some((id, link, full, desired)) = connection else {
+        return Ok(());
     };
-    set_status(Tone::Pending, "Synchronizing with Windows Sound\u{2026}");
-    let result = match link.request(&Request::Sync(&ids, full), &logger) {
+    set_status(Tone::Pending, "Synchronisation avec Windows Sound\u{2026}");
+    let result = match link.request(&Request::Sync(&desired, full), &logger) {
         Ok(result) => result,
         Err(err) => {
             logf!(logger, "Lost the administrator broker: {err}");
             link.close();
             clear_broker_connection(id);
             set_status(Tone::Error, LOST_BROKER);
-            return;
+            return Err(LOST_BROKER.to_string());
         }
     };
-    // Removed cables are detached now either way, so their devices can go.
+    // Removed cables are detached now either way, so their phantom devices can go.
     forget_removed_cables(&link, id, &logger);
     if let Err(err) = result {
         logf!(logger, "Windows device synchronization failed: {err}");
-        set_status(Tone::Error, "Windows Sound synchronization failed \u{00b7} see the diagnostic log");
-        return;
+        let msg = "Échec de la synchronisation Windows Sound — voir le journal de diagnostic".to_string();
+        set_status(Tone::Error, &msg);
+        return Err(msg);
     }
-    if let Some(c) = broker().conn.as_mut().filter(|c| c.id == id) {
-        c.synced = true;
-    }
-    logf!(logger, "Windows Sound now synchronized with {} cable(s)", ids.len());
-    if ids.is_empty() {
+    if desired.is_empty() {
+        if let Some(c) = broker().conn.as_mut().filter(|c| c.id == id) {
+            c.synced = true;
+        }
+        logf!(logger, "Windows Sound now synchronized with 0 cable(s)");
         clear_status();
+        return Ok(());
+    }
+
+    let mut missing = wait_cables_present(&desired, Duration::from_millis(4500));
+    if !missing.is_empty() && allow_reset {
+        let missing_names = missing.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ");
+        logf!(
+            logger,
+            "Cable(s) not present in Windows PnP after attach ({missing_names}); resetting usbip-win2 controller"
+        );
+        set_status(
+            Tone::Pending,
+            "Réinitialisation du contrôleur USB virtuel (usbip-win2)\u{2026}",
+        );
+        match link.reset_ude(&logger) {
+            Ok(ResetOutcome::Restarted) => {
+                set_status(Tone::Pending, "Rattachement des câbles virtuels\u{2026}");
+                match link.request(&Request::Sync(&desired, true), &logger) {
+                    Ok(Ok(())) => {
+                        missing = wait_cables_present(&desired, Duration::from_secs(6));
+                    }
+                    Ok(Err(err)) => {
+                        logf!(logger, "Re-attach after UDE reset failed: {err}");
+                        let msg = format!("Échec du rattachement après réinitialisation usbip-win2 : {err}");
+                        set_status(Tone::Error, &msg);
+                        return Err(msg);
+                    }
+                    Err(err) => {
+                        logf!(logger, "Lost the administrator broker after UDE reset: {err}");
+                        link.close();
+                        clear_broker_connection(id);
+                        set_status(Tone::Error, LOST_BROKER);
+                        return Err(LOST_BROKER.to_string());
+                    }
+                }
+            }
+            Ok(ResetOutcome::RebootRequired) => {
+                let msg =
+                    "Contrôleur USB virtuel (usbip-win2) bloqué — redémarrez Windows pour le réinitialiser."
+                        .to_string();
+                logf!(logger, "{msg}");
+                set_status(Tone::Error, &msg);
+                return Err(msg);
+            }
+            Ok(ResetOutcome::Failed(err)) => {
+                logf!(logger, "Virtual USB controller reset failed: {err}");
+            }
+            Err(err) => {
+                logf!(logger, "Lost the administrator broker during UDE reset: {err}");
+                link.close();
+                clear_broker_connection(id);
+                set_status(Tone::Error, LOST_BROKER);
+                return Err(LOST_BROKER.to_string());
+            }
+        }
+    }
+
+    if missing.is_empty() {
+        if let Some(c) = broker().conn.as_mut().filter(|c| c.id == id) {
+            c.synced = true;
+        }
+        logf!(logger, "Windows Sound now synchronized with {} cable(s)", desired.len());
+        set_status(Tone::Ok, "Câbles actifs dans Windows Sound");
+        Ok(())
     } else {
-        set_status(Tone::Ok, "Devices available");
+        let names = missing.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ");
+        let msg = format!(
+            "Câble(s) virtuel(s) non détecté(s) par Windows ({names}) — redémarrez Windows ou réinstallez usbip-win2"
+        );
+        logf!(logger, "{msg}");
+        set_status(Tone::Error, &msg);
+        Err(msg)
     }
 }
 
@@ -476,6 +660,24 @@ fn serve_broker_requests(conn: &TcpStream, target: &ServerTarget, logger: &Logge
                 },
                 None => "ERR invalid cable list",
             },
+            ["DETACH", id] => match parse_cable_id(id) {
+                Some(id) => match detach_cable_bus(id, target, logger) {
+                    Ok(()) => "OK",
+                    Err(err) => {
+                        logf!(logger, "Broker detach failed: {err}");
+                        "ERR detach failed"
+                    }
+                },
+                None => "ERR invalid cable",
+            },
+            ["RESET_UDE"] => match reset_ude_controller(target, logger) {
+                ResetOutcome::Restarted => "OK",
+                ResetOutcome::RebootRequired => "REBOOT",
+                ResetOutcome::Failed(err) => {
+                    logf!(logger, "Broker UDE reset failed: {err}");
+                    "ERR reset failed"
+                }
+            },
             ["FORGET", id, serial] => match parse_cable_device(id, serial) {
                 Some((id, serial)) => match remove_cable_device(id, serial, logger) {
                     Ok(()) => "OK",
@@ -506,10 +708,14 @@ fn forget_request(id: u32, serial: &str) -> String {
     format!("FORGET {id} {serial}\n")
 }
 
+fn parse_cable_id(id: &str) -> Option<u32> {
+    id.parse().ok().filter(|id| (1..=MAX_CABLE_ID).contains(id))
+}
+
 /// The cable ID and serial number of a FORGET request. They are checked
 /// strictly, since the elevated broker deletes the device they name.
 fn parse_cable_device<'a>(id: &str, serial: &'a str) -> Option<(u32, &'a str)> {
-    let id: u32 = id.parse().ok().filter(|id| (1..=MAX_CABLE_ID).contains(id))?;
+    let id = parse_cable_id(id)?;
     is_valid_serial(serial).then_some((id, serial))
 }
 
@@ -596,6 +802,11 @@ mod tests {
             assert_eq!(read_line(&conn).unwrap(), "ERR invalid cable list");
         }
         (&conn).write_all(b"FORGET 3 A\\B\nFORGET 0 8F3A2C1D\nFORGET 3\n").unwrap();
+        assert_eq!(read_line(&conn).unwrap(), "ERR invalid cable");
+        assert_eq!(read_line(&conn).unwrap(), "ERR invalid cable");
+        assert_eq!(read_line(&conn).unwrap(), "ERR invalid request");
+        (&conn).write_all(b"DETACH 0\nDETACH 256\nDETACH abc\nDETACH\n").unwrap();
+        assert_eq!(read_line(&conn).unwrap(), "ERR invalid cable");
         assert_eq!(read_line(&conn).unwrap(), "ERR invalid cable");
         assert_eq!(read_line(&conn).unwrap(), "ERR invalid cable");
         assert_eq!(read_line(&conn).unwrap(), "ERR invalid request");

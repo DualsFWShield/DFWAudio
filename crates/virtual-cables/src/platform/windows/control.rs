@@ -5,7 +5,10 @@
 
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
-use super::broker::{forget_cable_devices, resync_cables, start_cable_broker, stop_cable_broker};
+use super::broker::{
+    detach_cable_before_remove, forget_cable_devices, request_cable_sync_blocking,
+    resync_cables_blocking, start_cable_broker, stop_cable_broker,
+};
 use crate::AppServer;
 use crate::config::{Cable, default_listen, new_cable, save_cables};
 use crate::logging::Logger;
@@ -93,7 +96,13 @@ pub fn snapshot() -> Snapshot {
     }
 }
 
+/// The cables Windows should have, in list order.
+pub fn cables() -> Vec<Cable> {
+    lock(&CABLES).clone()
+}
+
 /// The IDs of the cables Windows should have.
+#[allow(dead_code)]
 pub fn cable_ids() -> Vec<u32> {
     lock(&CABLES).iter().map(|c| c.id).collect()
 }
@@ -135,6 +144,9 @@ pub fn remove_cable(serial: &str) -> Result<(), String> {
     let mut updated = lock(&CABLES).clone();
     let index = updated.iter().position(|c| c.serial == serial).ok_or("That cable no longer exists.")?;
     let removed = updated.remove(index);
+    // Détache proprement le port USB/IP AVANT que le serveur ne coupe le socket TCP,
+    // sinon usbip2_ude risque de garder un nœud enfant fantôme sur le hub virtuel.
+    detach_cable_before_remove(&removed);
     apply_cables(updated, Some(removed))
 }
 
@@ -150,16 +162,14 @@ fn apply_cables(updated: Vec<Cable>, removed: Option<Cable>) -> Result<(), Strin
     if let Some(removed) = removed {
         forget_cable_devices(&removed);
     }
-    // Un câble supprimé puis recréé peut réutiliser le même ID USB : une
-    // synchronisation complète détache l'ancien port avant de rattacher le
-    // nouveau, sinon Windows garde une attache fantôme sans endpoint audio.
-    resync_cables();
-    saved.map_err(|err| format!("The cables were changed, but config could not be saved:\n{err}"))
+    let sync_res = request_cable_sync_blocking();
+    saved.map_err(|err| format!("The cables were changed, but config could not be saved:\n{err}"))?;
+    sync_res
 }
 
 /// Brings the server and Windows Sound back in line with the cables, for
 /// recovering from a failure: starts the USB/IP server if it is not running,
-/// then detaches and attaches every cable again.
+/// then detaches and attaches every cable again (and resets usbip-win2 if needed).
 pub fn sync_now() -> Result<(), String> {
     let _change = lock(&CHANGES);
     let started = match manager() {
@@ -169,6 +179,7 @@ pub fn sync_now() -> Result<(), String> {
         None => Ok(()),
     };
     changed();
-    resync_cables();
-    started
+    let sync_res = resync_cables_blocking();
+    started?;
+    sync_res
 }
