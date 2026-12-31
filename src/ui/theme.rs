@@ -19,6 +19,7 @@ pub const OK: Color = Color::hex(0x4ADE80);
 pub const WARN: Color = Color::hex(0xFBBF24);
 pub const DANGER: Color = Color::hex(0xF87171);
 pub const VIOLET: Color = Color::hex(0x9B8CFF);
+pub const INFO: Color = Color::hex(0x6FA8FF);
 
 /// Couleurs d'accent attribuées aux sorties (stables pour un même identifiant).
 pub const PALETTE: [Color; 6] = [

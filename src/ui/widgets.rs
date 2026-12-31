@@ -241,6 +241,155 @@ pub fn badge_w(label: &str) -> f32 {
     measure_cached(label, 10.5, Weight::Semibold).ceil() + 14.0
 }
 
+// ---------------------------------------------------------------- Barre supérieure
+
+pub fn topbar_btn_w(label: &str) -> f32 {
+    (measure_cached(label, 12.0, Weight::Medium).ceil() + 22.0).max(60.0)
+}
+
+/// Bouton uniforme de barre supérieure (hauteur 30 px, typo 12 px).
+pub fn topbar_btn(
+    ui: &mut Ui,
+    label: &str,
+    selected: bool,
+    accent: Color,
+    tinted: bool,
+) -> Response {
+    let id = ui.id();
+    let width = topbar_btn_w(label);
+    let rect = ui.allocate(vec2(width, 30.0));
+    let mut response = ui.interact(id, rect);
+    let hover = ui
+        .animate(
+            id,
+            0,
+            if response.hovered { 1.0 } else { 0.0 },
+            SpringKind::Snappy,
+        )
+        .clamp(0.0, 1.0);
+    let (fill, stroke, ink) = if selected {
+        (
+            alpha(accent, 50),
+            alpha(accent, 225),
+            lighten(accent, 0.42),
+        )
+    } else if tinted {
+        (
+            alpha(accent, 18).mix(alpha(accent, 44), hover),
+            alpha(accent, 110).mix(accent, hover * 0.85),
+            lighten(accent, 0.28).mix(Color::WHITE, hover * 0.35),
+        )
+    } else {
+        (
+            CARD_HI.mix(HOVER, hover),
+            BORDER.mix(alpha(accent, 160), hover * 0.8),
+            TEXT,
+        )
+    };
+    ui.fill(rect, 9.0, fill);
+    ui.stroke(rect, 9.0, 1.0, stroke);
+    ui.text_in(rect, label, 12.0, Weight::Medium, ink, Align::Center);
+    if ui.focus_ring_visible(id) {
+        ui.stroke(rect.expand(2.0), 11.0, 2.0, accent);
+    }
+    response.changed = response.clicked;
+    response
+}
+
+fn topbar_seg_w(label: &str, compact: bool) -> f32 {
+    let pad = if compact { 14.0 } else { 18.0 };
+    let min_w = if compact { 48.0 } else { 56.0 };
+    (measure_cached(label, 12.0, Weight::Medium).ceil() + pad).max(min_w)
+}
+
+pub fn topbar_segmented_w(labels: &[&str], compact: bool) -> f32 {
+    if labels.is_empty() {
+        return 0.0;
+    }
+    let inner: f32 = labels.iter().map(|l| topbar_seg_w(l, compact)).sum();
+    6.0 + inner + (labels.len() - 1) as f32 * 2.0
+}
+
+/// Groupe segmenté encadré pour la barre supérieure (hauteur 30 px).
+/// Retourne l'index cliqué s'il y a lieu.
+pub fn topbar_segmented(
+    ui: &mut Ui,
+    items: &[(&str, bool, Color, &str)],
+    compact: bool,
+) -> Option<usize> {
+    if items.is_empty() {
+        return None;
+    }
+    let labels: Vec<&str> = items.iter().map(|(l, _, _, _)| *l).collect();
+    let total_w = topbar_segmented_w(&labels, compact);
+    let outer = ui.allocate(vec2(total_w, 30.0));
+    ui.fill(outer, 9.0, BG);
+    ui.stroke(outer, 9.0, 1.0, BORDER);
+
+    let mut x = outer.x + 3.0;
+    let mut clicked = None;
+    for (i, &(label, selected, accent, tip)) in items.iter().enumerate() {
+        let seg_w = topbar_seg_w(label, compact);
+        let seg_rect = Rect::new(x, outer.y + 3.0, seg_w, 24.0);
+        let was_clicked = ui.keyed(i, |ui| {
+            let id = ui.id();
+            let r = ui.interact(id, seg_rect);
+            let hover = ui
+                .animate(
+                    id,
+                    0,
+                    if r.hovered { 1.0 } else { 0.0 },
+                    SpringKind::Snappy,
+                )
+                .clamp(0.0, 1.0);
+            if selected {
+                ui.fill(seg_rect, 6.5, alpha(accent, 48));
+                ui.stroke(seg_rect, 6.5, 1.0, alpha(accent, 215));
+                ui.text_in(
+                    seg_rect,
+                    label,
+                    12.0,
+                    Weight::Medium,
+                    lighten(accent, 0.42),
+                    Align::Center,
+                );
+            } else {
+                if hover > 0.01 {
+                    ui.fill(seg_rect, 6.5, alpha(HOVER, (hover * 210.0).round() as u8));
+                }
+                ui.text_in(
+                    seg_rect,
+                    label,
+                    12.0,
+                    Weight::Medium,
+                    MUTED.mix(TEXT, hover * 0.85),
+                    Align::Center,
+                );
+            }
+            if ui.focus_ring_visible(id) {
+                ui.stroke(seg_rect.expand(1.5), 8.0, 2.0, accent);
+            }
+            ui.tooltip(&r, tip);
+            r.clicked
+        });
+        if was_clicked {
+            clicked = Some(i);
+        }
+        x += seg_w + 2.0;
+    }
+    clicked
+}
+
+/// Séparateur vertical centré entre deux groupes de la barre supérieure.
+pub fn topbar_sep(ui: &mut Ui) {
+    let rect = ui.allocate(vec2(1.0, 30.0));
+    ui.fill(
+        Rect::new(rect.x, rect.y + 6.0, 1.0, 18.0),
+        0.5,
+        alpha(MUTED, 58),
+    );
+}
+
 /// Puce cliquable (hauteur 28).
 pub fn chip(ui: &mut Ui, label: &str, selected: bool, accent: Color) -> Response {
     let id = ui.id();
@@ -851,5 +1000,35 @@ mod tests {
         assert!(TEXT_MEASURE_CACHE.with(|c| c.borrow().is_empty()));
         assert!(CARD_HEIGHT_CACHE.with(|c| c.borrow().is_empty()));
         assert!(EQ_CURVE_CACHE.with(|c| c.borrow().is_none()));
+    }
+
+    #[test]
+    fn topbar_widgets_render_with_consistent_sizes() {
+        let mut rt = Runtime::new(theme());
+        let stream_w = topbar_segmented_w(&["Partagé", "Exclusif"], false);
+        let lat_w = topbar_segmented_w(&["Basse", "Équilibré", "Stable"], false);
+        let info_w = topbar_btn_w("Infos");
+        let quit_w = topbar_btn_w("Quitter");
+        assert!(stream_w > 110.0);
+        assert!(lat_w > stream_w);
+        assert!(info_w >= 60.0);
+        assert!(quit_w >= 60.0);
+        let _ = rt.frame(900.0, 120.0, 1.0, 0.016, |ui| {
+            ui.row(|ui| {
+                let _ = topbar_segmented(
+                    ui,
+                    &[
+                        ("Partagé", true, VIOLET, "Mode partagé"),
+                        ("Exclusif", false, WARN, "Mode exclusif"),
+                    ],
+                    false,
+                );
+                topbar_sep(ui);
+                let _ = topbar_btn(ui, "NOAH ▾", false, OK, true);
+                let _ = topbar_btn(ui, "Actualiser", false, ACCENT, false);
+                let _ = topbar_btn(ui, "Infos", true, INFO, true);
+                let _ = topbar_btn(ui, "Quitter", false, DANGER, true);
+            });
+        });
     }
 }

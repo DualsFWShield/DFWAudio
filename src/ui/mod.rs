@@ -704,6 +704,9 @@ impl<'a> Host<'a> {
             self.profiles_modal(ui);
             return;
         }
+        if self.show_diagnostics && self.escape_pressed {
+            self.show_diagnostics = false;
+        }
         self.escape_pressed = false;
         if w < 10.0 || h < 10.0 {
             return;
@@ -764,34 +767,31 @@ impl<'a> Host<'a> {
     // ------------------------------------------------------------ barre supérieure
 
     fn top_bar(&mut self, ui: &mut Ui, area: Rect, w: f32) {
-        let compact = w < 900.0;
-        let show_subtitle = w >= 1140.0;
-        let lat: [(LatencyMode, &str); 3] = if compact {
-            [
-                (LatencyMode::Safe, "Stable"),
-                (LatencyMode::Balanced, "Équil."),
-                (LatencyMode::Low, "Basse"),
-            ]
+        let compact = w < 960.0;
+        let show_subtitle = w >= 1180.0;
+        let lat_labels: [&str; 3] = if compact {
+            ["Basse", "Équil.", "Stable"]
         } else {
-            [
-                (LatencyMode::Safe, "Stable"),
-                (LatencyMode::Balanced, "Équilibré"),
-                (LatencyMode::Low, "Basse"),
-            ]
+            ["Basse", "Équilibré", "Stable"]
         };
-        let streams: [(StreamMode, &str); 2] = [
-            (StreamMode::Exclusive, "Exclusif"),
-            (StreamMode::Shared, "Partagé"),
-        ];
+        let lat_modes = [LatencyMode::Low, LatencyMode::Balanced, LatencyMode::Safe];
+        let stream_labels = ["Partagé", "Exclusif"];
+        let stream_modes = [StreamMode::Shared, StreamMode::Exclusive];
         let raw_profile = self
             .core
             .active_profile
             .clone()
             .unwrap_or_else(|| "Profils".into());
-        let prof_label = ellipsize(&raw_profile, 11.5, Weight::Medium, 44.0).into_owned();
+        let prof_short = ellipsize(
+            &raw_profile,
+            12.0,
+            Weight::Medium,
+            if compact { 46.0 } else { 68.0 },
+        );
+        let prof_btn = format!("{prof_short} ▾");
         let update_chip_label: Option<String> = match &self.update_state {
             UpdateCheckState::Done(Ok(UpdateStatus::Available(rel))) => {
-                Some(ellipsize(&format!("MAJ {}", rel.tag), 11.5, Weight::Medium, 92.0).into_owned())
+                Some(ellipsize(&format!("MAJ {}", rel.tag), 12.0, Weight::Medium, 92.0).into_owned())
             }
             UpdateCheckState::Downloading {
                 downloaded, total, ..
@@ -806,26 +806,32 @@ impl<'a> Host<'a> {
             UpdateCheckState::DownloadError { .. } => Some("MAJ !".to_string()),
             _ => None,
         };
-        let small = ["Actualiser", "Infos", "Quitter"];
-        let mut right_w = 0.0;
-        for (_, l) in lat {
-            right_w += chip_w(l);
-        }
-        for (_, l) in streams {
-            right_w += chip_w(l);
-        }
-        right_w += small_chip_w(&prof_label);
-        let mut items = 9usize;
-        if let Some(lbl) = &update_chip_label {
-            right_w += small_chip_w(lbl);
-            items += 1;
-        }
-        for l in small {
-            right_w += small_chip_w(l);
-        }
-        right_w += (items - 1) as f32 * 8.0;
 
-        let block_w = if show_subtitle { 232.0 } else { 150.0 };
+        let stream_w = topbar_segmented_w(&stream_labels, compact);
+        let lat_w = topbar_segmented_w(&lat_labels, compact);
+        let prof_w = topbar_btn_w(&prof_btn);
+        let refresh_w = topbar_btn_w("Actualiser");
+        let update_w = update_chip_label.as_deref().map(topbar_btn_w).unwrap_or(0.0);
+        let info_w = topbar_btn_w("Infos");
+        let quit_w = topbar_btn_w("Quitter");
+        let n_children = 9 + usize::from(update_chip_label.is_some());
+        let right_w = stream_w
+            + lat_w
+            + prof_w
+            + refresh_w
+            + update_w
+            + info_w
+            + quit_w
+            + 3.0
+            + (n_children - 1) as f32 * 8.0;
+
+        let block_w = if show_subtitle {
+            222.0
+        } else if compact {
+            130.0
+        } else {
+            150.0
+        };
         ui.row_at(area, |ui| {
             logo(ui, 32.0);
             let rect = ui.allocate(vec2(block_w, 36.0));
@@ -851,61 +857,116 @@ impl<'a> Host<'a> {
                     Align::Left,
                 );
             }
-            push_right(ui, right_w);
+            push_right(ui, right_w + 8.0);
 
-            for (mode, label) in lat {
-                let active = self.core.engine.latency == mode;
-                let r = chip(ui, label, active, ACCENT);
-                ui.tooltip(&r, mode.description());
-                if r.clicked && !active {
-                    if let Err(e) = self.core.engine.set_latency_mode(mode) {
-                        self.core.set_error(format!("Latence : {e}"));
-                    }
-                }
-            }
-            for (mode, label) in streams {
-                let active = self.core.engine.stream_mode == mode;
-                let r = chip(ui, label, active, VIOLET);
-                ui.tooltip(&r, mode.description());
-                if r.clicked && !active {
+            // Groupe 1 : Mode WASAPI
+            let clicked_stream = ui.keyed("tb_stream", |ui| {
+                topbar_segmented(
+                    ui,
+                    &[
+                        (
+                            stream_labels[0],
+                            self.core.engine.stream_mode == StreamMode::Shared,
+                            VIOLET,
+                            StreamMode::Shared.description(),
+                        ),
+                        (
+                            stream_labels[1],
+                            self.core.engine.stream_mode == StreamMode::Exclusive,
+                            WARN,
+                            StreamMode::Exclusive.description(),
+                        ),
+                    ],
+                    compact,
+                )
+            });
+            if let Some(i) = clicked_stream {
+                let mode = stream_modes[i];
+                if self.core.engine.stream_mode != mode {
                     if mode == StreamMode::Exclusive {
                         if let Some(name) = self.core.default_output_active_name() {
                             self.core.set_error(format!(
                                 "Mode exclusif impossible : « {name} » est la sortie par défaut Windows et cela bloquerait toutes les autres applications. Retirez-la des sorties actives ou utilisez le mode partagé."
                             ));
-                            continue;
+                        } else if let Err(e) = self.core.engine.set_stream_mode(mode) {
+                            self.core.set_error(format!("Mode de flux : {e}"));
                         }
-                    }
-                    if let Err(e) = self.core.engine.set_stream_mode(mode) {
+                    } else if let Err(e) = self.core.engine.set_stream_mode(mode) {
                         self.core.set_error(format!("Mode de flux : {e}"));
                     }
                 }
             }
-            let r = small_chip(ui, &prof_label, self.profile_menu_open, ACCENT);
+
+            topbar_sep(ui);
+
+            // Groupe 2 : Latence
+            let clicked_lat = ui.keyed("tb_latency", |ui| {
+                topbar_segmented(
+                    ui,
+                    &[
+                        (
+                            lat_labels[0],
+                            self.core.engine.latency == LatencyMode::Low,
+                            ACCENT,
+                            LatencyMode::Low.description(),
+                        ),
+                        (
+                            lat_labels[1],
+                            self.core.engine.latency == LatencyMode::Balanced,
+                            ACCENT,
+                            LatencyMode::Balanced.description(),
+                        ),
+                        (
+                            lat_labels[2],
+                            self.core.engine.latency == LatencyMode::Safe,
+                            ACCENT,
+                            LatencyMode::Safe.description(),
+                        ),
+                    ],
+                    compact,
+                )
+            });
+            if let Some(i) = clicked_lat {
+                let mode = lat_modes[i];
+                if self.core.engine.latency != mode {
+                    if let Err(e) = self.core.engine.set_latency_mode(mode) {
+                        self.core.set_error(format!("Latence : {e}"));
+                    }
+                }
+            }
+
+            topbar_sep(ui);
+
+            // Groupe 3 : Profil
+            let r = topbar_btn(ui, &prof_btn, self.profile_menu_open, OK, true);
             let tip = format!("Profils : {raw_profile} (charger, enregistrer, importer/exporter)");
             ui.tooltip(&r, &tip);
             if r.clicked {
                 self.profile_menu_open = true;
             }
-            let r = small_chip(ui, "Actualiser", false, MUTED);
+
+            topbar_sep(ui);
+
+            // Groupe 4 : Actions & navigation
+            let r = topbar_btn(ui, "Actualiser", false, ACCENT, false);
             ui.tooltip(&r, "Actualiser les périphériques et les applications audio.");
             if r.clicked {
                 self.core.request_devices(true, false);
                 self.core.request_apps();
             }
             if let Some(lbl) = &update_chip_label {
-                let r = small_chip(ui, lbl, true, WARN);
+                let r = topbar_btn(ui, lbl, true, WARN, true);
                 ui.tooltip(&r, "Mise à jour disponible — cliquez pour télécharger et installer.");
                 if r.clicked {
                     self.show_diagnostics = true;
                 }
             }
-            let r = small_chip(ui, "Infos", self.show_diagnostics, MUTED);
+            let r = topbar_btn(ui, "Infos", self.show_diagnostics, INFO, true);
             ui.tooltip(&r, "Journal de diagnostic, à propos et vérification des mises à jour.");
             if r.clicked {
                 self.show_diagnostics = !self.show_diagnostics;
             }
-            let r = small_chip(ui, "Quitter", false, DANGER);
+            let r = topbar_btn(ui, "Quitter", false, DANGER, true);
             ui.tooltip(
                 &r,
                 "Arrête proprement le moteur et restaure la sortie par défaut Windows.",
@@ -1072,7 +1133,9 @@ impl<'a> Host<'a> {
                     }
                 });
                 text(ui, &body, 10.5, Weight::Regular, MUTED);
-                if show_cable_shortcut && !matches!(self.core.view, ActiveView::Sources) {
+                if show_cable_shortcut
+                    && (!matches!(self.core.view, ActiveView::Sources) || self.show_diagnostics)
+                {
                     if small_chip(ui, "+ Câble virtuel DFW", false, VIOLET).clicked {
                         open_cables = true;
                     }
@@ -1084,6 +1147,7 @@ impl<'a> Host<'a> {
         }
         if open_cables {
             self.core.view = ActiveView::Sources;
+            self.show_diagnostics = false;
         }
     }
 
@@ -1131,38 +1195,72 @@ impl<'a> Host<'a> {
         }
 
         // Navigation principale : Sources & Applis
-        let is_sources = matches!(self.core.view, ActiveView::Sources);
+        let is_sources = !self.show_diagnostics && matches!(self.core.view, ActiveView::Sources);
         let src_routes = self.core.engine.routes().len();
         let nav_label = format!("{src_routes} route{}", if src_routes > 1 { "s" } else { "" });
         let nav_clicked = ui.keyed("nav_sources", |ui| {
-            fast_card(ui, |ui| {
-                let bw = badge_w(&nav_label);
-                let w = ui.available_width();
-                let clicked = ui.row(|ui| {
-                    let r = link_text(
-                        ui,
-                        (w - bw - 8.0).max(60.0),
-                        "Sources & Applis",
-                        13.0,
-                        Weight::Semibold,
-                        if is_sources { ACCENT } else { TEXT },
-                    );
-                    push_right(ui, bw);
-                    let _ = badge(ui, &nav_label, ACCENT);
-                    r.clicked
-                });
-                text(
-                    ui,
-                    "Routage par application, Tout le PC et câbles virtuels",
-                    10.0,
-                    Weight::Regular,
-                    DIM,
-                );
-                clicked
-            })
+            let id = ui.id();
+            let avail_w = ui.available_width();
+            let rect = ui.allocate(vec2(avail_w, 68.0));
+            let resp = ui.interact(id, rect);
+            let hover = ui
+                .animate(
+                    id,
+                    0,
+                    if resp.hovered { 1.0 } else { 0.0 },
+                    SpringKind::Snappy,
+                )
+                .clamp(0.0, 1.0);
+            let fill = if is_sources {
+                alpha(ACCENT, 20).mix(CARD_HI, 0.35)
+            } else {
+                CARD.mix(CARD_HI, hover)
+            };
+            let stroke = if is_sources {
+                alpha(ACCENT, 195)
+            } else {
+                BORDER.mix(alpha(ACCENT, 130), hover * 0.75)
+            };
+            ui.fill(rect, 14.0, fill);
+            ui.stroke(rect, 14.0, 1.0, stroke);
+            let bw = badge_w(&nav_label);
+            let title_w = (rect.w - 32.0 - bw - 8.0).max(60.0);
+            ui.text_in(
+                Rect::new(rect.x + 16.0, rect.y + 13.0, title_w, 20.0),
+                "Sources & Applis",
+                13.0,
+                Weight::Semibold,
+                if is_sources { ACCENT } else { TEXT },
+                Align::Left,
+            );
+            draw_badge(
+                ui,
+                Rect::new(rect.right() - 16.0 - bw, rect.y + 13.0, bw, 20.0),
+                &nav_label,
+                ACCENT,
+            );
+            let sub = ellipsize(
+                "Routage par application, Tout le PC et câbles virtuels",
+                10.0,
+                Weight::Regular,
+                (rect.w - 32.0).max(60.0),
+            );
+            ui.text_in(
+                Rect::new(rect.x + 16.0, rect.y + 39.0, (rect.w - 32.0).max(60.0), 16.0),
+                &sub,
+                10.0,
+                Weight::Regular,
+                DIM,
+                Align::Left,
+            );
+            if ui.focus_ring_visible(id) {
+                ui.stroke(rect.expand(2.0), 16.0, 2.0, ACCENT);
+            }
+            resp.clicked
         });
         if nav_clicked {
             self.core.view = ActiveView::Sources;
+            self.show_diagnostics = false;
         }
 
         section_label(ui, &format!("Sorties actives · {}", self.core.order.len()));
@@ -1189,7 +1287,8 @@ impl<'a> Host<'a> {
             let Some(ctl) = self.core.engine.output_control(id) else {
                 continue;
             };
-            let selected = matches!(&self.core.view, ActiveView::Output(cur) if cur == id);
+            let selected =
+                !self.show_diagnostics && matches!(&self.core.view, ActiveView::Output(cur) if cur == id);
             let accent = accent_for(id);
             let name = self.core.output_display_name(id);
             let full = self.core.device_full_name(id);
@@ -1277,7 +1376,11 @@ impl<'a> Host<'a> {
                         }
                     });
 
-                    let _ = text_fixed(ui, w, &quality_line, 10.0, Weight::Regular, DIM);
+                    let q_id = ui.id();
+                    let q_rect = text_fixed(ui, w, &quality_line, 10.0, Weight::Regular, DIM);
+                    if ui.interact(q_id, q_rect).clicked {
+                        to_select = Some(id.clone());
+                    }
 
                     let gain = ctl.gain();
                     let muted = ctl.mute();
@@ -1554,6 +1657,7 @@ impl<'a> Host<'a> {
                         Instant::now() + runtime::failed_retry_delay(0),
                     );
                     self.core.view = ActiveView::Failed(id.clone());
+                    self.show_diagnostics = false;
                 }
                 let name = self.core.device_name(&id);
                 self.core.set_error(format!("{name} : {e}"));
